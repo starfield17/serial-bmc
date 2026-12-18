@@ -47,7 +47,7 @@ make -C target-c99 test size
 ### 2. Run the Live QEMU Dual-Serial + QMP Demo
 
 ```bash
-/home/gray/.conda/envs/Lab/bin/python qemu/run_demo.py
+python3 qemu/run_demo.py
 ```
 
 The single-command demo boots a real `qemu-system-x86_64` VM with dual Unix
@@ -60,14 +60,14 @@ serial sockets (`uart0.sock`, `uart1.sock`) and QMP (`qmp.sock`), then verifies:
 ### 3. Interactive QEMU Lab
 
 ```bash
-eval "$(/home/gray/.conda/envs/Lab/bin/python qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
+eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 
 ./target/release/sbmc health
 ./target/release/sbmc console --duration-ms 500
 ./target/release/sbmc send info
 ./target/release/sbmc qmp registers
 
-/home/gray/.conda/envs/Lab/bin/python qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
+python3 qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
 ```
 
 ### 4. Opt-in Antigravity Skill Installation

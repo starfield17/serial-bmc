@@ -33,18 +33,18 @@ Endpoint formats: `unix:/path/to/sock`, `tcp:host:port`, `pty:/dev/pts/N`, or
 
 ## 2. Local QEMU Dual-Serial Lab
 
-From `/home/gray/work/serial-bmc` (using Conda Lab Python):
+From the `serial-bmc` repository root:
 
 ```bash
 # Build bare-metal Multiboot1 guest (~8.3 KB .text embedding target-c99) and boot QEMU
-eval "$(/home/gray/.conda/envs/Lab/bin/python qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
+eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 
 # Check lab status / stop lab
-/home/gray/.conda/envs/Lab/bin/python qemu/launch_qemu.py status --run-dir /tmp/sbmc-qemu
-/home/gray/.conda/envs/Lab/bin/python qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
+python3 qemu/launch_qemu.py status --run-dir /tmp/sbmc-qemu
+python3 qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
 
 # Run full 4-stage live verification demo (baseline, noise-storm transfer, panic recovery, hang+QMP)
-/home/gray/.conda/envs/Lab/bin/python qemu/run_demo.py
+python3 qemu/run_demo.py
 ```
 
 ## 3. Exact `sbmc` CLI Reference

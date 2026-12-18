@@ -1,4 +1,4 @@
-#!/home/gray/.conda/envs/Lab/bin/python
+#!/usr/bin/env python3
 """Manage a live QEMU dual-serial + QMP instance running the bare-metal SBMC/1 guest."""
 
 from __future__ import annotations

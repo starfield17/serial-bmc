@@ -1,4 +1,4 @@
-#!/home/gray/.conda/envs/Lab/bin/python
+#!/usr/bin/env python3
 """End-to-end live verification demo for Serial-BMC (SBMC/1) on real QEMU dual-serial + QMP."""
 
 from __future__ import annotations
@@ -123,7 +123,7 @@ def main() -> int:
     try:
         log(f"[boot] Launching real QEMU dual-serial + QMP VM in {run_dir}...", quiet)
         start_proc = subprocess.run(
-            [str(LAUNCH_SCRIPT), "start", "--run-dir", str(run_dir), "--no-build"],
+            [sys.executable, str(LAUNCH_SCRIPT), "start", "--run-dir", str(run_dir), "--no-build"],
             capture_output=True,
             text=True,
             check=True,
@@ -356,7 +356,7 @@ def main() -> int:
         return 0
     finally:
         subprocess.run(
-            [str(LAUNCH_SCRIPT), "stop", "--run-dir", str(run_dir)],
+            [sys.executable, str(LAUNCH_SCRIPT), "stop", "--run-dir", str(run_dir)],
             capture_output=True,
         )
         shutil.rmtree(run_dir, ignore_errors=True)
