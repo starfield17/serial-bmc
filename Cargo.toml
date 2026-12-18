@@ -1,0 +1,16 @@
+[package]
+name = "serial-bmc"
+version = "0.1.0"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "2026 Kermit: Noisy-UART anti-printk framed multiplexer and Out-of-Band Agent BMC"
+
+[lib]
+name = "serial_bmc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sbmc"
+path = "src/main.rs"
+
+[dependencies]

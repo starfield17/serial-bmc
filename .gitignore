@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+
+# C99 target build artifacts
+/target-c99/sbmc-target-demo
+/target-c99/test_proto
+/target-c99/*.o
+
+# QEMU bare-metal build & runtime state
+/qemu/build/
+/qemu/run/
+
+# General build/runtime junk
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.img
+*.sock
+*.pid
+*.log
+*.ppm
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+*~
+*.swp
