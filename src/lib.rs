@@ -2,6 +2,7 @@
 
 pub mod arq;
 pub mod cli;
+pub mod inject;
 pub mod json;
 pub mod mcp;
 pub mod proto;

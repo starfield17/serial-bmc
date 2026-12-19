@@ -609,6 +609,15 @@ fn rust_cli_vs_c99_responder_end_to_end() {
         Some("ok:noise=256")
     );
 
+    // 3b. Verify exec/stage/save commands are gated off unless --enable-exec is passed
+    let (code, j) = run(&["send", "--ctrl", &sock_arg, "sh", "echo", "hi"]);
+    assert_eq!(code, 0);
+    assert_eq!(j.get("is_error").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("err:exec-disabled")
+    );
+
     // 4. `sbmc put` (sliding window=4 + CRC32 + SHA-256 + --verify) and `sbmc get`
     let put_file = tmp.join("upload.bin");
     let get_file = tmp.join("download.bin");
@@ -1079,4 +1088,780 @@ fn handle_mock_ctrl(stream: &mut UnixStream, hung: &AtomicBool) {
             }
         }
     }
+}
+
+#[test]
+fn rust_cli_vs_c99_tty_responder_over_real_pty() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let c99_dir = manifest_dir.join("target-c99");
+    let status = Command::new("make")
+        .arg("sbmc_target_tty")
+        .current_dir(&c99_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to build target-c99/sbmc_target_tty");
+    assert!(status.success(), "make sbmc_target_tty failed");
+
+    let tmp = unique_tmp_dir("tty_pty");
+    let spool_path = tmp.join("last-out.bin");
+
+    // Spawn a tiny Python raw PTY pair bridge linking host_pty <-> target_pty so both
+    // Rust `SerialStream::Device` (`stty`) and C99 `sbmc_target_tty` (`tcsetattr`) operate
+    // on real Linux TTY character devices.
+    let pty_bridge_script = r#"
+import os, pty, select, sys, termios
+
+m1, s1 = pty.openpty()
+m2, s2 = pty.openpty()
+for fd in (m1, s1, m2, s2):
+    t = termios.tcgetattr(fd)
+    # raw mode on masters/slaves before handing off
+    t[0] = 0
+    t[1] = 0
+    t[2] = (t[2] & ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.HUPCL)) | termios.CS8 | termios.CLOCAL | termios.CREAD
+    t[3] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, t)
+
+print(os.ttyname(s1), os.ttyname(s2), flush=True)
+
+try:
+    while True:
+        r, _, _ = select.select([m1, m2], [], [], 0.2)
+        if m1 in r:
+            try:
+                data = os.read(m1, 4096)
+                if data:
+                    os.write(m2, data)
+            except OSError:
+                pass
+        if m2 in r:
+            try:
+                data = os.read(m2, 4096)
+                if data:
+                    os.write(m1, data)
+            except OSError:
+                pass
+except KeyboardInterrupt:
+    pass
+"#;
+
+    let mut bridge = Command::new("python3")
+        .args(["-u", "-c", pty_bridge_script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn python3 PTY bridge");
+
+    let mut bridge_out = BufReader::new(bridge.stdout.take().unwrap());
+    let mut line = String::new();
+    bridge_out.read_line(&mut line).expect("read PTY paths");
+    let _bridge_guard = ChildGuard(bridge);
+
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "unexpected PTY bridge output: {line:?}");
+    let host_tty = parts[0].to_string();
+    let target_tty = parts[1].to_string();
+    let ctrl_arg = format!("serial:{host_tty}@115200");
+
+    let target = Command::new(c99_dir.join("sbmc_target_tty"))
+        .args([
+            "--serial",
+            &target_tty,
+            "--baud",
+            "115200",
+            "--enable-exec",
+            "--exec-timeout-s",
+            "1",
+            "--spool",
+            spool_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn sbmc_target_tty");
+    let _target_guard = ChildGuard(target);
+
+    thread::sleep(Duration::from_millis(120));
+
+    let run = |args: &[&str]| {
+        let vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let out = cli::run(&vec);
+        let json = parse_json(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON '{}': {e}", out.stdout));
+        (out.exit_code, json)
+    };
+
+    // 1. Health & info & selftest over serial:<tty>@115200
+    let (code, j) = run(&["health", "--ctrl", &ctrl_arg]);
+    assert_eq!(code, 0, "health failed: {j}");
+    assert_eq!(j.get("state").and_then(|v| v.as_str()), Some("healthy"));
+
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, "info"]);
+    assert_eq!(code, 0, "info failed: {j}");
+    let info = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(info.contains("sbmc-target-tty v1"), "info={info}");
+    assert!(info.contains("cap=65536"), "info={info}");
+
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, "selftest"]);
+    assert_eq!(code, 0, "selftest failed: {j}");
+    let st = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(st.contains("selftest=ok"), "selftest={st}");
+
+    // 2. Full binary 4096B payload containing ALL byte values 0x00..=0xFF
+    //    (explicitly exercises 0x11 XON, 0x13 XOFF, 0x03 Ctrl-C, 0x04 EOF, 0x00 NUL, CR/LF)
+    let mut bin_payload = Vec::with_capacity(4096);
+    for i in 0..4096usize {
+        bin_payload.push((i & 0xFF) as u8);
+    }
+    let in_path = tmp.join("all_bytes.bin");
+    let out_path = tmp.join("all_bytes_out.bin");
+    fs::write(&in_path, &bin_payload).unwrap();
+
+    let (code, j) = run(&[
+        "put",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        "--verify",
+        in_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "put --window 4 --verify failed: {j}");
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(sha256_hex(&sha256(&bin_payload)).as_str())
+    );
+
+    let (code, j) = run(&[
+        "get",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        out_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "get --window 4 failed: {j}");
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(fs::read(&out_path).unwrap(), bin_payload);
+
+    // 3. Storm simulation over real PTYs
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, "storm on"]);
+    assert_eq!(code, 0, "storm on failed: {j}");
+    let (code, j) = run(&[
+        "put",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        "--verify",
+        "--timeout-ms",
+        "300",
+        "--retries",
+        "12",
+        in_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "storm put failed: {j}");
+    assert!(j.get("noise_bytes").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(j.get("retries").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    let (code, _) = run(&["send", "--ctrl", &ctrl_arg, "storm off"]);
+    assert_eq!(code, 0);
+
+    // 4. --enable-exec: sh command + timeout kill + stage-last
+    let (code, j) = run(&[
+        "send",
+        "--ctrl",
+        &ctrl_arg,
+        "--timeout-ms",
+        "5000",
+        "sh uname -s",
+    ]);
+    assert_eq!(code, 0, "sh uname failed: {j}");
+    let sh_resp = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        sh_resp.starts_with("rc=0 bytes=") && sh_resp.contains("Linux"),
+        "unexpected sh resp: {sh_resp:?}"
+    );
+
+    // Timeout enforcement (responder configured with --exec-timeout-s 1)
+    let (code, j) = run(&[
+        "send",
+        "--ctrl",
+        &ctrl_arg,
+        "--timeout-ms",
+        "5000",
+        "sh sleep 5",
+    ]);
+    assert_eq!(code, 0, "sh timeout cmd failed: {j}");
+    let to_resp = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        to_resp.starts_with("rc=124 ") && to_resp.contains("timeout"),
+        "expected timeout summary, got: {to_resp:?}"
+    );
+
+    // Multi-slice stage-get over a 90 KiB file (> 64 KiB hosted xfer buffer cap)
+    let mut big_data = Vec::with_capacity(90 * 1024);
+    let mut rng = XorShift64(0x1234_5678_9ABC_DEF0u64);
+    for _ in 0..(90 * 1024) {
+        big_data.push(rng.next_u8());
+    }
+    let big_src = tmp.join("big_90k.bin");
+    fs::write(&big_src, &big_data).unwrap();
+
+    let stage1_cmd = format!("stage-get {} 0 65536", big_src.display());
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, &stage1_cmd]);
+    assert_eq!(code, 0, "stage-get slice 1 failed: {j}");
+    let s1 = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        s1.contains("ok file_size=92160 offset=0 len=65536 eof=0 sha256="),
+        "unexpected stage1: {s1}"
+    );
+    let slice1_out = tmp.join("slice1.bin");
+    let (code, j) = run(&[
+        "get",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        slice1_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "get slice 1 failed: {j}");
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+
+    let stage2_cmd = format!("stage-get {} 65536 65536", big_src.display());
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, &stage2_cmd]);
+    assert_eq!(code, 0, "stage-get slice 2 failed: {j}");
+    let s2 = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        s2.contains("ok file_size=92160 offset=65536 len=26624 eof=1 sha256="),
+        "unexpected stage2: {s2}"
+    );
+    let slice2_out = tmp.join("slice2.bin");
+    let (code, j) = run(&[
+        "get",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        slice2_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "get slice 2 failed: {j}");
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+
+    let mut reassembled = fs::read(&slice1_out).unwrap();
+    reassembled.extend_from_slice(&fs::read(&slice2_out).unwrap());
+    assert_eq!(reassembled.len(), big_data.len());
+    assert_eq!(sha256(&reassembled), sha256(&big_data));
+
+    // stage-last after truncated sh output
+    let (code, j) = run(&[
+        "send",
+        "--ctrl",
+        &ctrl_arg,
+        "--timeout-ms",
+        "5000",
+        "sh seq 1 120",
+    ]);
+    assert_eq!(code, 0);
+    let seq_resp = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        seq_resp.contains("truncated"),
+        "expected truncated summary: {seq_resp:?}"
+    );
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, "stage-last"]);
+    assert_eq!(code, 0);
+    let sl_resp = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(sl_resp.starts_with("ok file_size="), "stage-last={sl_resp}");
+    let last_out = tmp.join("last_pulled.txt");
+    let (code, _) = run(&[
+        "get",
+        "--ctrl",
+        &ctrl_arg,
+        "--window",
+        "4",
+        last_out.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let last_text = fs::read_to_string(&last_out).unwrap();
+    assert!(last_text.starts_with("1\n2\n") && last_text.ends_with("119\n120\n"));
+
+    // 5. save-put + append-put round-trip
+    let part1_path = tmp.join("p1.bin");
+    let part2_path = tmp.join("p2.bin");
+    let saved_dst = tmp.join("saved_on_target.bin");
+    let p1 = b"HEADER-PART-1\x00\x11\x13";
+    let p2 = b"BODY-PART-2\x0a\x0d\xff";
+    fs::write(&part1_path, p1).unwrap();
+    fs::write(&part2_path, p2).unwrap();
+
+    let (code, _) = run(&[
+        "put",
+        "--ctrl",
+        &ctrl_arg,
+        "--verify",
+        part1_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let save_cmd = format!("save-put {}", saved_dst.display());
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, &save_cmd]);
+    assert_eq!(code, 0, "save-put failed: {j}");
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("ok bytes=16 total=16")
+    );
+
+    let (code, _) = run(&[
+        "put",
+        "--ctrl",
+        &ctrl_arg,
+        "--verify",
+        part2_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    let append_cmd = format!("append-put {}", saved_dst.display());
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, &append_cmd]);
+    assert_eq!(code, 0, "append-put failed: {j}");
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("ok bytes=14 total=30")
+    );
+
+    let mut expected_saved = Vec::new();
+    expected_saved.extend_from_slice(p1);
+    expected_saved.extend_from_slice(p2);
+    assert_eq!(fs::read(&saved_dst).unwrap(), expected_saved);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inject_bin_and_src_modes_over_real_pty_shell() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let c99_dir = manifest_dir.join("target-c99");
+    let status = Command::new("make")
+        .arg("sbmc_target_tty")
+        .current_dir(&c99_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to build target-c99/sbmc_target_tty");
+    assert!(status.success(), "make sbmc_target_tty failed");
+
+    let tmp = unique_tmp_dir("inject");
+    let console_sock = tmp.join("console.sock");
+
+    // Harness creates:
+    // 1. A Unix socket server (`console.sock`) simulating QEMU's COM1 serial console:
+    //    first connection sees a mock `sbmc-virgin login:` / `Password:` prompt, then drops
+    //    into a real `/bin/sh` attached to a PTY; subsequent connections attach to the live shell.
+    // 2. A raw PTY pair (`host_ctrl_tty` <-> `target_ctrl_tty`) simulating COM2 (`/dev/ttyS1`).
+    let harness_script = r#"
+import os, pty, select, socket, subprocess, sys, termios
+
+sock_path = sys.argv[1]
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+# Raw PTY pair for ctrl channel (COM2)
+cm1, cs1 = pty.openpty()
+cm2, cs2 = pty.openpty()
+for fd in (cm1, cs1, cm2, cs2):
+    t = termios.tcgetattr(fd)
+    t[0] = 0
+    t[1] = 0
+    t[2] = (t[2] & ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.HUPCL)) | termios.CS8 | termios.CLOCAL | termios.CREAD
+    t[3] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, t)
+
+# PTY-backed interactive shell with initial mock login prompt
+sh_master, sh_slave = pty.openpty()
+sh_proc = subprocess.Popen(
+    ["/bin/sh", "-c",
+     "printf 'Ubuntu 26.04 LTS\\n'; "
+     "while true; do "
+     "  printf 'sbmc-virgin login: '; read u || exit 1; "
+     "  [ -z \"$u\" ] && continue; "
+     "  printf 'Password: '; read p || exit 1; "
+     "  if [ \"$u\" = 'testuser' ] && [ \"$p\" = 'testpass' ]; then exec /bin/sh; fi; "
+     "  printf 'Login incorrect\\n'; "
+     "done"],
+    stdin=sh_slave, stdout=sh_slave, stderr=sh_slave,
+    close_fds=True, start_new_session=True,
+)
+os.close(sh_slave)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+srv.setblocking(False)
+
+print(os.ttyname(cs1), os.ttyname(cs2), flush=True)
+
+client = None
+pending_out = bytearray()
+
+try:
+    while True:
+        rlist = [srv, sh_master, cm1, cm2]
+        if client is not None:
+            rlist.append(client)
+        r, _, _ = select.select(rlist, [], [], 0.1)
+
+        if srv in r:
+            try:
+                c, _ = srv.accept()
+                c.setblocking(False)
+                if client is not None:
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+                client = c
+                if pending_out:
+                    try:
+                        client.sendall(pending_out)
+                        pending_out.clear()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+        if sh_master in r:
+            try:
+                data = os.read(sh_master, 4096)
+                if data:
+                    if client is not None:
+                        try:
+                            client.sendall(data)
+                        except OSError:
+                            client.close()
+                            client = None
+                            pending_out.extend(data)
+                    else:
+                        pending_out.extend(data)
+            except OSError:
+                pass
+
+        if client is not None and client in r:
+            try:
+                data = client.recv(4096)
+                if not data:
+                    client.close()
+                    client = None
+                else:
+                    os.write(sh_master, data)
+            except OSError:
+                try:
+                    client.close()
+                except OSError:
+                    pass
+                client = None
+
+        if cm1 in r:
+            try:
+                data = os.read(cm1, 4096)
+                if data:
+                    os.write(cm2, data)
+            except OSError:
+                pass
+        if cm2 in r:
+            try:
+                data = os.read(cm2, 4096)
+                if data:
+                    os.write(cm1, data)
+            except OSError:
+                pass
+except KeyboardInterrupt:
+    pass
+finally:
+    try:
+        sh_proc.terminate()
+    except OSError:
+        pass
+"#;
+
+    let mut harness = Command::new("python3")
+        .args(["-u", "-c", harness_script, console_sock.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn inject test harness");
+    let mut out_reader = BufReader::new(harness.stdout.take().unwrap());
+    let mut line = String::new();
+    out_reader.read_line(&mut line).expect("read harness PTYs");
+    let _harness_guard = ChildGuard(harness);
+
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "unexpected harness output: {line:?}");
+    let host_ctrl_tty = parts[0].to_string();
+    let target_ctrl_tty = parts[1].to_string();
+    let console_arg = format!("unix:{}", console_sock.display());
+    let ctrl_arg = format!("serial:{host_ctrl_tty}@115200");
+
+    let run = |args: &[&str]| {
+        let vec: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let out = cli::run(&vec);
+        let json = parse_json(&out.stdout)
+            .unwrap_or_else(|e| panic!("invalid JSON '{}': {e}", out.stdout));
+        (out.exit_code, json)
+    };
+
+    // 1. `--mode bin` with auto-login (`--user`/`--password`) + `--enable-exec`
+    let bin_remote = tmp.join("injected-bin");
+    let payload_bin = c99_dir.join("sbmc_target_tty");
+    let expected_bin_sha = sha256_hex(&sha256(&fs::read(&payload_bin).unwrap()));
+
+    let (code, j) = run(&[
+        "inject",
+        "--console",
+        &console_arg,
+        "--mode",
+        "bin",
+        "--payload",
+        payload_bin.to_str().unwrap(),
+        "--remote-bin",
+        bin_remote.to_str().unwrap(),
+        "--target-serial",
+        &target_ctrl_tty,
+        "--baud",
+        "115200",
+        "--enable-exec",
+        "--user",
+        "testuser",
+        "--password",
+        "testpass",
+        "--line-delay-ms",
+        "1",
+        "--timeout-ms",
+        "20000",
+    ]);
+    assert_eq!(code, 0, "inject --mode bin failed: {j}");
+    assert_eq!(j.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(j.get("mode").and_then(|v| v.as_str()), Some("bin"));
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(expected_bin_sha.as_str())
+    );
+    let pid_bin = j.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+    assert!(pid_bin > 0, "expected positive pid: {j}");
+
+    // Immediately talk to the injected responder over ctrl TTY!
+    let (code, j) = run(&["health", "--ctrl", &ctrl_arg]);
+    assert_eq!(code, 0, "health against injected bin failed: {j}");
+    assert_eq!(j.get("state").and_then(|v| v.as_str()), Some("healthy"));
+
+    let (code, j) = run(&[
+        "send",
+        "--ctrl",
+        &ctrl_arg,
+        "--timeout-ms",
+        "5000",
+        "sh uname -s",
+    ]);
+    assert_eq!(code, 0, "sh uname against injected bin failed: {j}");
+    let sh_out = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(
+        sh_out.starts_with("rc=0 bytes=") && sh_out.contains("Linux"),
+        "unexpected sh_out={sh_out:?}"
+    );
+
+    // Stop first injected responder before testing `--mode src`
+    let _ = Command::new("kill").arg(pid_bin.to_string()).status();
+    thread::sleep(Duration::from_millis(150));
+
+    // 2. `--mode src` attaching to already-logged-in shell, compiling C99 remotely!
+    let src_remote = tmp.join("injected-src");
+    let (code, j) = run(&[
+        "inject",
+        "--console",
+        &console_arg,
+        "--mode",
+        "src",
+        "--src-dir",
+        c99_dir.to_str().unwrap(),
+        "--remote-bin",
+        src_remote.to_str().unwrap(),
+        "--target-serial",
+        &target_ctrl_tty,
+        "--baud",
+        "115200",
+        "--line-delay-ms",
+        "1",
+        "--timeout-ms",
+        "25000",
+    ]);
+    assert_eq!(code, 0, "inject --mode src failed: {j}");
+    assert_eq!(j.get("mode").and_then(|v| v.as_str()), Some("src"));
+    let pid_src = j.get("pid").and_then(|v| v.as_i64()).unwrap_or(0);
+    assert!(pid_src > 0, "expected positive src pid: {j}");
+
+    let (code, j) = run(&["send", "--ctrl", &ctrl_arg, "info"]);
+    assert_eq!(code, 0, "info against injected src responder failed: {j}");
+    let info = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
+    assert!(info.contains("sbmc-injected v1"), "info={info}");
+
+    let _ = Command::new("kill").arg(pid_src.to_string()).status();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mid_transfer_usb_disconnect_and_symlink_reenumeration() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let c99_dir = manifest_dir.join("target-c99");
+    let status = Command::new("make")
+        .arg("sbmc_target_tty")
+        .current_dir(&c99_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("failed to build target-c99/sbmc_target_tty");
+    assert!(status.success(), "make sbmc_target_tty failed");
+
+    let tmp = unique_tmp_dir("usb_reenum");
+    let usb_symlink = tmp.join("usb-esp32-by-id");
+
+    // Python bridge that simulates a real physical USB disconnect + re-enumeration mid-transfer:
+    // - Initially creates host PTY-A and points `usb_symlink -> PTY-A`.
+    // - After forwarding >= 2000 bytes from host -> target, forcibly closes PTY-A and unlinks
+    //   `usb_symlink` for 600ms.
+    // - Then creates a brand-new PTY-B at a different `/dev/pts/N`, repoints `usb_symlink -> PTY-B`,
+    //   and resumes forwarding bytes between PTY-B and target PTY.
+    let reenum_bridge_script = r#"
+import os, pty, select, sys, termios, time
+
+symlink_path = sys.argv[1]
+
+def make_raw_pty():
+    m, s = pty.openpty()
+    for fd in (m, s):
+        t = termios.tcgetattr(fd)
+        t[0] = 0
+        t[1] = 0
+        t[2] = (t[2] & ~(termios.CSIZE | termios.PARENB | termios.CSTOPB | termios.HUPCL)) | termios.CS8 | termios.CLOCAL | termios.CREAD
+        t[3] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, t)
+    return m, s, os.ttyname(s)
+
+tm, ts, tname = make_raw_pty()
+hm, hs, hname = make_raw_pty()
+if os.path.lexists(symlink_path):
+    os.unlink(symlink_path)
+os.symlink(hname, symlink_path)
+
+print(tname, flush=True)
+
+forwarded = 0
+swapped = False
+
+try:
+    while True:
+        r, _, _ = select.select([hm, tm], [], [], 0.05)
+        if hm in r:
+            try:
+                data = os.read(hm, 1024)
+                if data:
+                    os.write(tm, data)
+                    forwarded += len(data)
+            except OSError:
+                pass
+        if tm in r:
+            try:
+                data = os.read(tm, 1024)
+                if data:
+                    os.write(hm, data)
+            except OSError:
+                pass
+
+        if not swapped and forwarded >= 2000:
+            swapped = True
+            # Simulate abrupt physical USB unplug for 600ms
+            try:
+                os.unlink(symlink_path)
+            except OSError:
+                pass
+            os.close(hm)
+            os.close(hs)
+            time.sleep(0.6)
+            # Re-enumerate at a brand-new PTY device path
+            hm, hs, new_hname = make_raw_pty()
+            os.symlink(new_hname, symlink_path)
+except KeyboardInterrupt:
+    pass
+"#;
+
+    let mut bridge = Command::new("python3")
+        .args([
+            "-u",
+            "-c",
+            reenum_bridge_script,
+            usb_symlink.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn re-enumeration bridge");
+    let mut br_out = BufReader::new(bridge.stdout.take().unwrap());
+    let mut target_tty = String::new();
+    br_out.read_line(&mut target_tty).expect("read target tty");
+    let target_tty = target_tty.trim().to_string();
+    let _bridge_guard = ChildGuard(bridge);
+
+    let target = Command::new(c99_dir.join("sbmc_target_tty"))
+        .args(["--serial", &target_tty, "--baud", "115200"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn sbmc_target_tty");
+    let _target_guard = ChildGuard(target);
+
+    thread::sleep(Duration::from_millis(120));
+
+    let mut payload = Vec::with_capacity(8192);
+    let mut rng = XorShift64(0xCAFE_F00D_1337_4242u64);
+    for i in 0..8192usize {
+        if i < 256 {
+            payload.push(i as u8);
+        } else {
+            payload.push(rng.next_u8());
+        }
+    }
+    let expected_sha = sha256_hex(&sha256(&payload));
+    let in_file = tmp.join("disconnect_8k.bin");
+    fs::write(&in_file, &payload).unwrap();
+
+    let ctrl_arg = format!("serial:{}@115200", usb_symlink.display());
+    let out = cli::run(&[
+        "put".into(),
+        "--json".into(),
+        "--ctrl".into(),
+        ctrl_arg,
+        "--chunk-size".into(),
+        "200".into(),
+        "--window".into(),
+        "4".into(),
+        "--verify".into(),
+        "--timeout-ms".into(),
+        "400".into(),
+        "--retries".into(),
+        "12".into(),
+        "--reconnect-ms".into(),
+        "5000".into(),
+        in_file.to_str().unwrap().into(),
+    ]);
+    let j =
+        parse_json(&out.stdout).unwrap_or_else(|e| panic!("invalid JSON '{}': {e}", out.stdout));
+    assert_eq!(out.exit_code, 0, "mid-transfer reconnect put failed: {j}");
+    assert_eq!(j.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(expected_sha.as_str())
+    );
+    assert!(
+        j.get("reconnects").and_then(|v| v.as_i64()).unwrap_or(0) >= 1,
+        "expected reconnects >= 1 after USB symlink swap: {j}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -24,26 +24,35 @@ transfer and Out-of-Band (OOB) QEMU QMP inspection and hard-reset recovery.
 ## Repository Layout
 
 - [SPEC.md](SPEC.md) — `SBMC/1` wire framing, multiplexed channels, selective-repeat transfer + SHA-256, CLI `--json`/`--text`, MCP tools, and freestanding C99 API spec.
-- `src/`, `tests/`, `Cargo.toml` — Zero-dependency `#![forbid(unsafe_code)]` Rust host library, `sbmc` CLI, and `sbmc mcp` stdio JSON-RPC 2.0 server.
-- `target-c99/` — Freestanding zero-libc C99 core (`sbmc_proto.{h,c}` with COBS/CRC32/SHA-256 + `sbmc_responder.{h,c}`), hosted POSIX demo, and unit tests (`<15KB` `-m32` core footprint).
-- `qemu/` — Real `qemu-system-x86_64` dual-COM + QMP simulation lab:
+- `Makefile` — Top-level workflow (`build`, `build-release`, `clean`, `test`, `fmt`, `check`, `check-llvm`, `demo`, `bisect`, `test-hil-offline`), with `TOOLCHAIN=gcc|llvm`, `TARGET=<triple>`, `SYSROOT=<path>`, and `CROSS_COMPILE=<prefix>`.
+- `src/`, `tests/`, `Cargo.toml` — Zero-dependency `#![forbid(unsafe_code)]` Rust host library, `sbmc` CLI (including `sbmc inject` and USB/PTY auto-reconnect), and `sbmc mcp` stdio JSON-RPC 2.0 server.
+- `target-c99/` — Freestanding zero-libc C99 core (`sbmc_proto.{h,c}` with COBS/CRC32/SHA-256 + `sbmc_responder.{h,c}`, `<15KB` `-m32`/`aarch64`/`riscv64` core), hosted POSIX TTY/Unix responder (`sbmc_target_tty` / `sbmc-target-demo` with `--serial`, `--baud`, and opt-in `--enable-exec`), and unit tests.
+- `qemu/` — Real `qemu-system-x86_64` dual-COM + QMP simulation & HIL labs:
   - `qemu/guest/` — 32-bit x86 Multiboot1 kernel embedding `target-c99` directly, with compile-time synthetic revision & fault hooks (`panic`, `hang`, `corrupt`).
   - `qemu/launch_qemu.py` — Start/status/stop helper exposing `SBMC_CONSOLE`, `SBMC_CTRL`, and `SBMC_QMP`.
   - `qemu/run_demo.py` — Single-command 4-stage live verification suite.
   - `qemu/run_bisect.py` — Unattended QEMU dual-COM auto-bisect harness across synthetic firmware revisions under `printk` storms with QMP OOB recovery.
+  - `qemu/ubuntu_hil/` — Ubuntu 26.04 Server QEMU Hardware-in-the-Loop (HIL) harness (`launch_ubuntu_hil.py`, `--virgin` bootstrap mode, reconnectable `serial_proxy.py`, and `test_extreme_hil.py` disconnect/re-enumeration suite). See [qemu/ubuntu_hil/README.md](qemu/ubuntu_hil/README.md).
 - `skill/` — Installable Antigravity Agent Skill ([skill/SKILL.md](skill/SKILL.md) + opt-in [skill/install.sh](skill/install.sh)).
 
 ## Quick Start
 
-### 1. Build & Test Core (Rust + C99)
+### 1. Build & Test Core (Rust + C99, GCC & LLVM/Clang)
 
 ```bash
-# Rust CLI, MCP server, & noisy-channel transfer tests
-cargo test
-cargo build --release
+# Default debug build / optimized release build (`sbmc` + `target-c99/sbmc_target_tty`)
+make build
+make build-release
 
-# Freestanding C99 core & hosted demo (<15KB footprint)
-make -C target-c99 test size
+# Full format, clippy (-D warnings), Rust unit/integration tests, and C99 GCC tests + size (<15KB)
+make check
+
+# Optional LLVM/Clang native + freestanding cross-compile checks (x86 -m32, aarch64, riscv64)
+make check-llvm
+make build-release TOOLCHAIN=llvm
+
+# Offline Ubuntu 26.04 QEMU HIL extreme test suite (virgin inject + mid-transfer disconnect/re-enum)
+make test-hil-offline
 ```
 
 ### 2. Unattended QEMU Dual-COM Auto-Bisect Demo
@@ -75,13 +84,17 @@ python3 qemu/run_demo.py
 
 Verifies baseline dual-COM + QMP status, 4KB noisy-storm `put --verify` + `get` byte-for-byte transfer, kernel panic `health --recover`, and `cli; hlt` OOB `qmp registers` (`HLT=1`) + `qmp reset`.
 
-### 4. CLI, Reliable Transfer, `--json`/`--text`, & `sbmc mcp`
+### 4. CLI, Physical USB-Serial HIL, `sbmc inject`, `--enable-exec`, & `sbmc mcp`
 
 Every CLI subcommand accepts `--json` (default, both global `sbmc --json <cmd>` and
-per-subcommand `sbmc <cmd> --json`) or `--text` for compact human output:
+per-subcommand `sbmc <cmd> --json`) or `--text` for compact human output. Real TTY
+endpoints use `serial:<path>[@<baud>]` (or `pty:<path>[@<baud>]`) with hardened raw
+8N1 configuration (`-hupcl clocal -crtscts -ixon -ixoff`) and automatic USB/PTY
+disconnect & re-enumeration recovery (`--reconnect-ms <ms>`, default `5000`, `0` to
+disable; env `$SBMC_RECONNECT_MS`).
 
 ```bash
-# Start interactive QEMU lab
+# Start interactive bare-metal QEMU lab
 eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 
 # Structured JSON control & health checks
@@ -90,9 +103,23 @@ eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 ./target/release/sbmc --json console --duration-ms 500
 ./target/release/sbmc --json qmp registers
 
-# Windowed CRC32 + SHA-256 file transfer over noisy UART
-./target/release/sbmc --json put --name firmware.bin --chunk-size 200 --window 4 --verify ./firmware.bin
-./target/release/sbmc --json get --chunk-size 200 --window 4 ./firmware.readback.bin
+# Windowed CRC32 + SHA-256 file transfer over noisy UART or physical USB-serial
+./target/release/sbmc --json put --ctrl serial:/dev/ttyACM1@115200 --reconnect-ms 5000 \
+  --name firmware.bin --chunk-size 200 --window 4 --verify ./firmware.bin
+./target/release/sbmc --json get --ctrl serial:/dev/ttyACM1@115200 --window 4 ./firmware.readback.bin
+
+# Bootstrap responder onto a virgin Linux target over raw serial console (no network/pre-install)
+./target/release/sbmc --text inject --console unix:/tmp/sbmc-hil/console.sock \
+  --user ubuntu --password ubuntu --mode bin --target-serial /dev/ttyS1 --baud 115200 --enable-exec
+# Source-compile bootstrap (`--cc` optional; auto-detects cc/clang/gcc on target):
+./target/release/sbmc --text inject --console unix:/tmp/sbmc-hil/console.sock \
+  --mode src --cc clang --target-serial /dev/ttyS1 --baud 115200 --enable-exec
+
+# Hosted Linux responder `--enable-exec` commands (sh + resumable 64 KiB slice staging)
+./target/release/sbmc --text send --timeout-ms 15000 "sh uname -a"
+./target/release/sbmc --text send "stage-get /var/log/syslog 0 65536"   # or `stage-last`
+./target/release/sbmc --json get --window 4 ./syslog.part0
+./target/release/sbmc --text send "save-put /tmp/uploaded.bin"          # or `append-put`
 
 # Zero-dep stdio JSON-RPC 2.0 MCP server (exposes sbmc_probe, sbmc_send,
 # sbmc_console, sbmc_put, sbmc_get, sbmc_qmp, sbmc_health)

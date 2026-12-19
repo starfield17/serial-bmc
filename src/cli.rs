@@ -8,10 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::arq::{capture_console, SbmcClient, MAX_XFER_WINDOW};
+use crate::inject::{run_inject, InjectConfig, InjectMode};
 use crate::json::JsonValue;
 use crate::mcp::{self, McpDefaults};
 use crate::qmp::QmpClient;
-use crate::transport::{Endpoint, SerialStream};
+use crate::transport::{default_device_reconnect, Endpoint, SerialStream};
+use std::path::PathBuf;
 
 const GLOBAL_HELP: &str = "\
 sbmc - Serial-BMC (SBMC/1) noisy-UART multiplexer & Out-of-Band Agent BMC
@@ -28,6 +30,7 @@ SUBCOMMANDS:
     transfer    Reliable CRC32 + SHA-256 chunked file transfer (--put or --get)
     qmp         Out-of-Band QEMU QMP control (status, reset, quit, registers, hmc, screendump, raw)
     health      Composite BMC health check (QMP + console + framed UART) with optional --recover
+    inject      Bootstrap target-c99 responder onto a virgin Linux target over raw serial console
     mcp         Zero-dependency stdio JSON-RPC 2.0 MCP server exposing BMC & transfer tools
 
 OUTPUT FORMAT:
@@ -35,10 +38,11 @@ OUTPUT FORMAT:
     --text      Concise human-readable text output
 
 ENVIRONMENT DEFAULTS:
-    SBMC_CTRL       Default --ctrl endpoint (e.g. unix:/tmp/sbmc/uart1.sock)
-    SBMC_CONSOLE    Default --console endpoint (e.g. unix:/tmp/sbmc/uart0.sock)
-    SBMC_QMP        Default --qmp endpoint (e.g. unix:/tmp/sbmc/qmp.sock)
-    SBMC_FORMAT     Default output format ('json' or 'text'; overridden by --json/--text)
+    SBMC_CTRL         Default --ctrl endpoint (e.g. unix:/tmp/sbmc/uart1.sock or serial:/dev/ttyACM1@115200)
+    SBMC_CONSOLE      Default --console endpoint (e.g. unix:/tmp/sbmc/uart0.sock)
+    SBMC_QMP          Default --qmp endpoint (e.g. unix:/tmp/sbmc/qmp.sock)
+    SBMC_RECONNECT_MS Default USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
+    SBMC_FORMAT       Default output format ('json' or 'text'; overridden by --json/--text)
 
 Run `sbmc <SUBCOMMAND> --help` for subcommand options.
 ";
@@ -217,6 +221,7 @@ pub fn run(args: &[String]) -> CliOutcome {
         "transfer" => cmd_transfer(rest, format),
         "qmp" => cmd_qmp(rest, format),
         "health" => cmd_health(rest, format),
+        "inject" => cmd_inject(rest, format),
         "mcp" => {
             if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
                 let mut buf = Vec::new();
@@ -276,16 +281,23 @@ fn resolve_endpoint(
     Endpoint::parse(&raw)
 }
 
+fn resolve_reconnect(explicit: Option<u64>) -> Duration {
+    explicit
+        .map(Duration::from_millis)
+        .unwrap_or_else(default_device_reconnect)
+}
+
 fn cmd_probe(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
+    sbmc probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--json | --text]
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (default: $SBMC_CTRL)
     --payload <text>      Ping echo payload (default: sbmc-probe)
     --timeout-ms <ms>     Per-attempt timeout in ms (default: 300)
     --retries <n>         Max ARQ retries after first attempt (default: 8)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Concise human-readable output
 ";
@@ -293,6 +305,7 @@ OPTIONS:
     let mut payload = "sbmc-probe".to_string();
     let mut timeout_ms = 300u64;
     let mut retries = 8u32;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -316,6 +329,10 @@ OPTIONS:
                 Ok(v) => retries = v,
                 Err(e) => return CliOutcome::err(format, 2, "probe", e),
             },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
+                Err(e) => return CliOutcome::err(format, 2, "probe", e),
+            },
             other => {
                 return CliOutcome::err(format, 2, "probe", format!("unknown option '{other}'"))
             }
@@ -328,17 +345,18 @@ OPTIONS:
         Err(e) => return CliOutcome::err(format, 2, "probe", e),
     };
     let timeout = Duration::from_millis(timeout_ms.max(10));
-    let stream = match SerialStream::connect(&ep, timeout) {
-        Ok(s) => s,
-        Err(e) => return CliOutcome::err(format, 1, "probe", format!("connect failed: {e}")),
-    };
+    let stream =
+        match SerialStream::connect_with_reconnect(&ep, timeout, resolve_reconnect(reconnect_ms)) {
+            Ok(s) => s,
+            Err(e) => return CliOutcome::err(format, 1, "probe", format!("connect failed: {e}")),
+        };
 
     let mut client = SbmcClient::new(stream);
     match client.probe(&payload, timeout, retries) {
         Ok(res) => {
             let text = format!(
-                "probe ok seq={} rtt={}ms attempts={} noise={}B bad_frames={} payload={}",
-                res.seq, res.rtt_ms, res.attempts, res.noise_bytes, res.bad_frames, res.payload
+                "probe ok seq={} rtt={}ms attempts={} noise={}B bad_frames={} reconnects={} payload={}",
+                res.seq, res.rtt_ms, res.attempts, res.noise_bytes, res.bad_frames, res.reconnects, res.payload
             );
             CliOutcome::ok(
                 format,
@@ -351,6 +369,7 @@ OPTIONS:
                     ("payload", JsonValue::Str(res.payload)),
                     ("noise_bytes", JsonValue::Int(res.noise_bytes as i64)),
                     ("bad_frames", JsonValue::Int(res.bad_frames as i64)),
+                    ("reconnects", JsonValue::Int(res.reconnects as i64)),
                 ]),
                 text,
             )
@@ -362,12 +381,13 @@ OPTIONS:
 fn cmd_send(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--no-reply] [--json | --text] <cmd...>
+    sbmc send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--no-reply] [--json | --text] <cmd...>
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (default: $SBMC_CTRL)
     --timeout-ms <ms>     Per-attempt timeout in ms (default: 400)
     --retries <n>         Max ARQ retries after first attempt (default: 8)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --no-reply            Transmit command frame without waiting for RESP
     --json                Structured JSON output (default)
     --text                Concise human-readable output
@@ -375,6 +395,7 @@ OPTIONS:
     let mut ctrl = None;
     let mut timeout_ms = 400u64;
     let mut retries = 8u32;
+    let mut reconnect_ms: Option<u64> = None;
     let mut no_reply = false;
     let mut positional: Vec<String> = Vec::new();
 
@@ -397,6 +418,12 @@ OPTIONS:
             "--retries" if positional.is_empty() => {
                 match parse_u32_flag(args, &mut i, "--retries") {
                     Ok(v) => retries = v,
+                    Err(e) => return CliOutcome::err(format, 2, "send", e),
+                }
+            }
+            "--reconnect-ms" if positional.is_empty() => {
+                match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                    Ok(v) => reconnect_ms = Some(v),
                     Err(e) => return CliOutcome::err(format, 2, "send", e),
                 }
             }
@@ -428,10 +455,11 @@ OPTIONS:
         Err(e) => return CliOutcome::err(format, 2, "send", e),
     };
     let timeout = Duration::from_millis(timeout_ms.max(10));
-    let stream = match SerialStream::connect(&ep, timeout) {
-        Ok(s) => s,
-        Err(e) => return CliOutcome::err(format, 1, "send", format!("connect failed: {e}")),
-    };
+    let stream =
+        match SerialStream::connect_with_reconnect(&ep, timeout, resolve_reconnect(reconnect_ms)) {
+            Ok(s) => s,
+            Err(e) => return CliOutcome::err(format, 1, "send", format!("connect failed: {e}")),
+        };
 
     let mut client = SbmcClient::new(stream);
     match client.send_cmd(&cmd_str, timeout, retries, no_reply) {
@@ -454,6 +482,7 @@ OPTIONS:
                     ("is_error", JsonValue::Bool(res.is_error)),
                     ("noise_bytes", JsonValue::Int(res.noise_bytes as i64)),
                     ("bad_frames", JsonValue::Int(res.bad_frames as i64)),
+                    ("reconnects", JsonValue::Int(res.reconnects as i64)),
                 ]),
                 text,
             )
@@ -465,7 +494,7 @@ OPTIONS:
 fn cmd_console(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] [--until <substr>] [--send <text>] [--strip-frames] [--json | --text]
+    sbmc console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] [--until <substr>] [--send <text>] [--strip-frames] [--reconnect-ms <ms>] [--json | --text]
 
 OPTIONS:
     --console <addr>      Raw console endpoint (default: $SBMC_CONSOLE)
@@ -474,6 +503,7 @@ OPTIONS:
     --until <substr>      Stop early once substring appears in captured output
     --send <text>         Optional raw text to transmit before capturing
     --strip-frames        Strip valid in-band SBMC/1 frames from raw console output
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Raw captured console text
 ";
@@ -483,6 +513,7 @@ OPTIONS:
     let mut until: Option<String> = None;
     let mut send_text: Option<String> = None;
     let mut strip_frames = false;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -511,6 +542,10 @@ OPTIONS:
                 Err(e) => return CliOutcome::err(format, 2, "console", e),
             },
             "--strip-frames" => strip_frames = true,
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
+                Err(e) => return CliOutcome::err(format, 2, "console", e),
+            },
             other => {
                 return CliOutcome::err(format, 2, "console", format!("unknown option '{other}'"))
             }
@@ -523,7 +558,11 @@ OPTIONS:
         Err(e) => return CliOutcome::err(format, 2, "console", e),
     };
     let dur = Duration::from_millis(duration_ms.max(10));
-    let mut stream = match SerialStream::connect(&ep, dur.min(Duration::from_secs(2))) {
+    let mut stream = match SerialStream::connect_with_reconnect(
+        &ep,
+        dur.min(Duration::from_secs(2)),
+        resolve_reconnect(reconnect_ms),
+    ) {
         Ok(s) => s,
         Err(e) => return CliOutcome::err(format, 1, "console", format!("connect failed: {e}")),
     };
@@ -570,6 +609,7 @@ fn execute_put(
     verify: bool,
     timeout_ms: u64,
     retries: u32,
+    reconnect_ms: Option<u64>,
 ) -> CliOutcome {
     if window == 0 || window > MAX_XFER_WINDOW {
         return CliOutcome::err(
@@ -602,15 +642,18 @@ fn execute_put(
             .to_string()
     });
     let timeout = Duration::from_millis(timeout_ms.max(10));
-    let stream = match SerialStream::connect(&ep, timeout) {
-        Ok(s) => s,
-        Err(e) => return CliOutcome::err(format, 1, command_name, format!("connect failed: {e}")),
-    };
+    let stream =
+        match SerialStream::connect_with_reconnect(&ep, timeout, resolve_reconnect(reconnect_ms)) {
+            Ok(s) => s,
+            Err(e) => {
+                return CliOutcome::err(format, 1, command_name, format!("connect failed: {e}"))
+            }
+        };
     let mut client = SbmcClient::new(stream);
     match client.transfer_put_windowed(&name, &data, chunk_size, window, verify, timeout, retries) {
         Ok(res) => {
             let text = format!(
-                "put ok name={} bytes={} crc32=0x{:08x} sha256={} chunks={} window={} retries={} verified={} elapsed={}ms",
+                "put ok name={} bytes={} crc32=0x{:08x} sha256={} chunks={} window={} retries={} reconnects={} verified={} elapsed={}ms",
                 res.name,
                 res.bytes,
                 res.crc32,
@@ -618,6 +661,7 @@ fn execute_put(
                 res.chunks,
                 res.window,
                 res.retries,
+                res.reconnects,
                 res.verified,
                 res.elapsed_ms
             );
@@ -637,6 +681,7 @@ fn execute_put(
                     ("verified", JsonValue::Bool(res.verified)),
                     ("noise_bytes", JsonValue::Int(res.noise_bytes as i64)),
                     ("bad_frames", JsonValue::Int(res.bad_frames as i64)),
+                    ("reconnects", JsonValue::Int(res.reconnects as i64)),
                     ("elapsed_ms", JsonValue::Int(res.elapsed_ms as i64)),
                 ]),
                 text,
@@ -656,6 +701,7 @@ fn execute_get(
     window: usize,
     timeout_ms: u64,
     retries: u32,
+    reconnect_ms: Option<u64>,
 ) -> CliOutcome {
     if window == 0 || window > MAX_XFER_WINDOW {
         return CliOutcome::err(
@@ -670,10 +716,13 @@ fn execute_get(
         Err(e) => return CliOutcome::err(format, 2, command_name, e),
     };
     let timeout = Duration::from_millis(timeout_ms.max(10));
-    let stream = match SerialStream::connect(&ep, timeout) {
-        Ok(s) => s,
-        Err(e) => return CliOutcome::err(format, 1, command_name, format!("connect failed: {e}")),
-    };
+    let stream =
+        match SerialStream::connect_with_reconnect(&ep, timeout, resolve_reconnect(reconnect_ms)) {
+            Ok(s) => s,
+            Err(e) => {
+                return CliOutcome::err(format, 1, command_name, format!("connect failed: {e}"))
+            }
+        };
     let mut client = SbmcClient::new(stream);
     match client.transfer_get_windowed(chunk_size, window, timeout, retries) {
         Ok((data, res)) => {
@@ -686,7 +735,7 @@ fn execute_get(
                 );
             }
             let text = format!(
-                "get ok path={} remote={} bytes={} crc32=0x{:08x} sha256={} chunks={} window={} retries={} verified={} elapsed={}ms",
+                "get ok path={} remote={} bytes={} crc32=0x{:08x} sha256={} chunks={} window={} retries={} reconnects={} verified={} elapsed={}ms",
                 out_path,
                 res.name,
                 res.bytes,
@@ -695,6 +744,7 @@ fn execute_get(
                 res.chunks,
                 res.window,
                 res.retries,
+                res.reconnects,
                 res.verified,
                 res.elapsed_ms
             );
@@ -715,6 +765,7 @@ fn execute_get(
                     ("verified", JsonValue::Bool(res.verified)),
                     ("noise_bytes", JsonValue::Int(res.noise_bytes as i64)),
                     ("bad_frames", JsonValue::Int(res.bad_frames as i64)),
+                    ("reconnects", JsonValue::Int(res.reconnects as i64)),
                     ("elapsed_ms", JsonValue::Int(res.elapsed_ms as i64)),
                 ]),
                 text,
@@ -727,7 +778,7 @@ fn execute_get(
 fn cmd_put(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc put [--ctrl <addr>] [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--json | --text] <local-path>
+    sbmc put [--ctrl <addr>] [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--json | --text] <local-path>
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (default: $SBMC_CTRL)
@@ -737,6 +788,7 @@ OPTIONS:
     --verify              After upload, read back full payload and verify exact equality
     --timeout-ms <ms>     Per-attempt timeout in ms (default: 400)
     --retries <n>         Max ARQ retries per chunk (default: 10)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Concise human-readable output
 ";
@@ -748,6 +800,7 @@ OPTIONS:
     let mut verify = false;
     let mut timeout_ms = 400u64;
     let mut retries = 10u32;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -782,6 +835,10 @@ OPTIONS:
             },
             "--retries" => match parse_u32_flag(args, &mut i, "--retries") {
                 Ok(v) => retries = v,
+                Err(e) => return CliOutcome::err(format, 2, "put", e),
+            },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
                 Err(e) => return CliOutcome::err(format, 2, "put", e),
             },
             "--" => {
@@ -823,13 +880,14 @@ OPTIONS:
         verify,
         timeout_ms,
         retries,
+        reconnect_ms,
     )
 }
 
 fn cmd_get(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc get [--ctrl <addr>] [--chunk-size <n>] [--window <n>] [--timeout-ms <ms>] [--retries <n>] [--json | --text] <local-path>
+    sbmc get [--ctrl <addr>] [--chunk-size <n>] [--window <n>] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--json | --text] <local-path>
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (default: $SBMC_CTRL)
@@ -837,6 +895,7 @@ OPTIONS:
     --window <n>          Selective-repeat sliding window size in 1..=8 (default: 1)
     --timeout-ms <ms>     Per-attempt timeout in ms (default: 400)
     --retries <n>         Max ARQ retries per chunk (default: 10)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Concise human-readable output
 ";
@@ -846,6 +905,7 @@ OPTIONS:
     let mut window = 1usize;
     let mut timeout_ms = 400u64;
     let mut retries = 10u32;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -877,6 +937,10 @@ OPTIONS:
                 Ok(v) => retries = v,
                 Err(e) => return CliOutcome::err(format, 2, "get", e),
             },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
+                Err(e) => return CliOutcome::err(format, 2, "get", e),
+            },
             "--" => {
                 if let Some(p) = args.get(i + 1) {
                     out_path = Some(p.clone());
@@ -906,14 +970,22 @@ OPTIONS:
     };
 
     execute_get(
-        "get", format, ctrl, &path, chunk_size, window, timeout_ms, retries,
+        "get",
+        format,
+        ctrl,
+        &path,
+        chunk_size,
+        window,
+        timeout_ms,
+        retries,
+        reconnect_ms,
     )
 }
 
 fn cmd_transfer(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
+    sbmc transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--json | --text]
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (default: $SBMC_CTRL)
@@ -925,6 +997,7 @@ OPTIONS:
     --verify              After --put, read back full payload and verify byte equality
     --timeout-ms <ms>     Per-attempt timeout in ms (default: 400)
     --retries <n>         Max ARQ retries per frame (default: 10)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Concise human-readable output
 ";
@@ -937,6 +1010,7 @@ OPTIONS:
     let mut verify = false;
     let mut timeout_ms = 400u64;
     let mut retries = 10u32;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -977,6 +1051,10 @@ OPTIONS:
                 Ok(v) => retries = v,
                 Err(e) => return CliOutcome::err(format, 2, "transfer", e),
             },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
+                Err(e) => return CliOutcome::err(format, 2, "transfer", e),
+            },
             other => {
                 return CliOutcome::err(format, 2, "transfer", format!("unknown option '{other}'"))
             }
@@ -1005,10 +1083,19 @@ OPTIONS:
             verify,
             timeout_ms,
             retries,
+            reconnect_ms,
         )
     } else if let Some(out_path) = get_path {
         execute_get(
-            "transfer", format, ctrl, &out_path, chunk_size, window, timeout_ms, retries,
+            "transfer",
+            format,
+            ctrl,
+            &out_path,
+            chunk_size,
+            window,
+            timeout_ms,
+            retries,
+            reconnect_ms,
         )
     } else {
         unreachable!()
@@ -1143,7 +1230,7 @@ fn detect_panic(text: &str) -> bool {
 fn cmd_health(args: &[String], mut format: OutputFormat) -> CliOutcome {
     const HELP: &str = "\
 USAGE:
-    sbmc health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
+    sbmc health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] [--timeout-ms <ms>] [--retries <n>] [--reconnect-ms <ms>] [--json | --text]
 
 OPTIONS:
     --ctrl <addr>         Framed serial endpoint (fallback: $SBMC_CTRL)
@@ -1154,6 +1241,7 @@ OPTIONS:
     --console-ms <ms>     Console sampling window in ms (default: 300)
     --timeout-ms <ms>     Per-attempt probe timeout in ms (default: 300)
     --retries <n>         Max ARQ retries for initial probe (default: 4)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
     --json                Structured JSON output (default)
     --text                Concise human-readable output
 ";
@@ -1165,6 +1253,7 @@ OPTIONS:
     let mut console_ms = 300u64;
     let mut timeout_ms = 300u64;
     let mut retries = 4u32;
+    let mut reconnect_ms: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1199,6 +1288,10 @@ OPTIONS:
             },
             "--retries" => match parse_u32_flag(args, &mut i, "--retries") {
                 Ok(v) => retries = v,
+                Err(e) => return CliOutcome::err(format, 2, "health", e),
+            },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
                 Err(e) => return CliOutcome::err(format, 2, "health", e),
             },
             other => {
@@ -1249,6 +1342,7 @@ OPTIONS:
     }
 
     let timeout = Duration::from_millis(timeout_ms.max(20));
+    let reconnect_win = resolve_reconnect(reconnect_ms);
 
     // 1. QMP probe
     let mut qmp_reachable = false;
@@ -1278,9 +1372,13 @@ OPTIONS:
     let mut console_error = String::new();
     if let Some(ep) = &console_ep {
         let dur = Duration::from_millis(console_ms.max(20));
-        match SerialStream::connect(ep, dur.min(Duration::from_secs(1)))
-            .map_err(|e| format!("{e}"))
-            .and_then(|mut s| capture_console(&mut s, dur, 16384, None, None, false))
+        match SerialStream::connect_with_reconnect(
+            ep,
+            dur.min(Duration::from_secs(1)),
+            reconnect_win,
+        )
+        .map_err(|e| format!("{e}"))
+        .and_then(|mut s| capture_console(&mut s, dur, 16384, None, None, false))
         {
             Ok(res) => {
                 console_reachable = true;
@@ -1299,7 +1397,7 @@ OPTIONS:
     let mut ctrl_bad_frames = 0u64;
     let mut ctrl_error = String::new();
     if let Some(ep) = &ctrl_ep {
-        match SerialStream::connect(ep, timeout)
+        match SerialStream::connect_with_reconnect(ep, timeout, reconnect_win)
             .map_err(|e| format!("{e}"))
             .and_then(|s| SbmcClient::new(s).probe("sbmc-health", timeout, retries))
         {
@@ -1329,8 +1427,10 @@ OPTIONS:
                     let deadline = Instant::now() + Duration::from_millis(wait_boot_ms.max(200));
                     while Instant::now() < deadline {
                         thread::sleep(Duration::from_millis(100));
-                        let probe_timeout = Duration::from_millis(timeout_ms.clamp(50, 300));
-                        if let Ok(s) = SerialStream::connect(c_ep, probe_timeout) {
+                        let probe_timeout = Duration::from_millis(timeout_ms.clamp(50, 1000));
+                        if let Ok(s) =
+                            SerialStream::connect_with_reconnect(c_ep, probe_timeout, reconnect_win)
+                        {
                             if let Ok(res) =
                                 SbmcClient::new(s).probe("sbmc-recover", probe_timeout, 1)
                             {
@@ -1433,5 +1533,229 @@ OPTIONS:
             OutputFormat::Json => JsonValue::obj(fields).to_json_string(),
             OutputFormat::Text => text,
         },
+    }
+}
+
+fn cmd_inject(args: &[String], mut format: OutputFormat) -> CliOutcome {
+    const HELP: &str = "\
+USAGE:
+    sbmc inject [--console <addr>] [--mode bin|src] [--payload <path> | --src-dir <path>]
+                [--cc <compiler>] [--remote-bin <path>] [--target-serial <dev>] [--baud <rate>]
+                [--enable-exec] [--in-place] [--no-compress]
+                [--user <user>] [--password <pass>]
+                [--line-bytes <n>] [--line-delay-ms <ms>] [--timeout-ms <ms>]
+                [--reconnect-ms <ms>] [--json | --text]
+
+OPTIONS:
+    --console <addr>      Raw serial console shell endpoint (default: $SBMC_CONSOLE)
+    --mode bin|src        Bootstrap mode: prebuilt binary (default) or C99 source compile
+    --payload <path>      Local responder binary for --mode bin (default: target-c99/sbmc_target_tty)
+    --src-dir <path>      Local C99 source dir for --mode src (default: target-c99)
+    --cc <compiler>       C compiler for --mode src (default: auto-detect cc, clang, gcc on target)
+    --remote-bin <path>   Destination path on target (default: /tmp/sbmc-responder)
+    --target-serial <dev> Target TTY device for responder (default: /dev/ttyS1)
+    --baud <rate>         Serial baud rate passed to responder (default: 115200)
+    --enable-exec         Start responder with --enable-exec (sh/stage-get/save-put)
+    --in-place            Hot-upgrade current console TTY in place via exec (single-serial mode)
+    --no-compress         Skip gzip compression in --mode bin
+    --user <user>         Optional username for automatic serial getty login
+    --password <pass>     Optional password for automatic serial getty login
+    --line-bytes <n>      Base64 line width in 16..=256 (default: 64)
+    --line-delay-ms <ms>  Pacing delay between base64 lines in ms (default: 8)
+    --timeout-ms <ms>     Overall inject timeout in ms (default: 30000)
+    --reconnect-ms <ms>   USB/PTY reconnect window in ms for serial:/pty: (default: 5000, 0=disable)
+    --json                Structured JSON output (default)
+    --text                Concise human-readable output
+";
+    let mut console_ep = None;
+    let mut mode = InjectMode::Bin;
+    let mut payload_path: Option<PathBuf> = None;
+    let mut src_dir: Option<PathBuf> = None;
+    let mut cc: Option<String> = None;
+    let mut remote_bin = "/tmp/sbmc-responder".to_string();
+    let mut target_serial = "/dev/ttyS1".to_string();
+    let mut target_serial_explicit = false;
+    let mut baud = 115200u32;
+    let mut enable_exec = false;
+    let mut in_place = false;
+    let mut no_compress = false;
+    let mut user: Option<String> = None;
+    let mut password: Option<String> = None;
+    let mut line_bytes = 64usize;
+    let mut line_delay_ms = 8u64;
+    let mut timeout_ms = 30000u64;
+    let mut reconnect_ms: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return CliOutcome::help(HELP),
+            "--json" => format = OutputFormat::Json,
+            "--text" => format = OutputFormat::Text,
+            "--console" => match next_val(args, &mut i, "--console") {
+                Ok(v) => console_ep = Some(v.to_string()),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--mode" => match next_val(args, &mut i, "--mode") {
+                Ok("bin") => mode = InjectMode::Bin,
+                Ok("src") => mode = InjectMode::Src,
+                Ok(other) => {
+                    return CliOutcome::err(
+                        format,
+                        2,
+                        "inject",
+                        format!("invalid --mode '{other}' (expected 'bin' or 'src')"),
+                    )
+                }
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--payload" => match next_val(args, &mut i, "--payload") {
+                Ok(v) => payload_path = Some(PathBuf::from(v)),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--src-dir" => match next_val(args, &mut i, "--src-dir") {
+                Ok(v) => src_dir = Some(PathBuf::from(v)),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--cc" => match next_val(args, &mut i, "--cc") {
+                Ok(v) => cc = Some(v.to_string()),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--remote-bin" => match next_val(args, &mut i, "--remote-bin") {
+                Ok(v) => remote_bin = v.to_string(),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--target-serial" => match next_val(args, &mut i, "--target-serial") {
+                Ok(v) => {
+                    target_serial = v.to_string();
+                    target_serial_explicit = true;
+                }
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--baud" => match parse_u32_flag(args, &mut i, "--baud") {
+                Ok(v) => baud = v,
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--enable-exec" => enable_exec = true,
+            "--in-place" => in_place = true,
+            "--no-compress" => no_compress = true,
+            "--user" => match next_val(args, &mut i, "--user") {
+                Ok(v) => user = Some(v.to_string()),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--password" => match next_val(args, &mut i, "--password") {
+                Ok(v) => password = Some(v.to_string()),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--line-bytes" => match parse_usize_flag(args, &mut i, "--line-bytes") {
+                Ok(v) => line_bytes = v,
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--line-delay-ms" => match parse_u64_flag(args, &mut i, "--line-delay-ms") {
+                Ok(v) => line_delay_ms = v,
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--timeout-ms" => match parse_u64_flag(args, &mut i, "--timeout-ms") {
+                Ok(v) => timeout_ms = v,
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            "--reconnect-ms" => match parse_u64_flag(args, &mut i, "--reconnect-ms") {
+                Ok(v) => reconnect_ms = Some(v),
+                Err(e) => return CliOutcome::err(format, 2, "inject", e),
+            },
+            other => {
+                return CliOutcome::err(format, 2, "inject", format!("unknown option '{other}'"))
+            }
+        }
+        i += 1;
+    }
+
+    let ep = match resolve_endpoint(console_ep, "SBMC_CONSOLE", "--console") {
+        Ok(ep) => ep,
+        Err(e) => return CliOutcome::err(format, 2, "inject", e),
+    };
+
+    let cfg = InjectConfig {
+        console: ep,
+        mode,
+        payload_path,
+        src_dir,
+        cc,
+        remote_bin,
+        target_serial,
+        target_serial_explicit,
+        baud,
+        enable_exec,
+        in_place,
+        no_compress,
+        user,
+        password,
+        line_bytes,
+        line_delay_ms,
+        timeout_ms,
+        reconnect_window: resolve_reconnect(reconnect_ms),
+    };
+
+    match run_inject(&cfg) {
+        Ok(res) => {
+            let text = format!(
+                "inject ok mode={} raw={}B wire={}B sha256={} remote={} target={} pid={} in_place={} elapsed={}ms",
+                res.mode,
+                res.bytes_raw,
+                res.bytes_wire,
+                res.sha256,
+                res.remote_bin,
+                res.target_serial,
+                res.pid,
+                res.in_place,
+                res.elapsed_ms
+            );
+            CliOutcome::ok(
+                format,
+                JsonValue::obj(vec![
+                    ("ok", JsonValue::Bool(true)),
+                    ("command", JsonValue::Str("inject".into())),
+                    ("mode", JsonValue::Str(res.mode)),
+                    ("bytes_raw", JsonValue::Int(res.bytes_raw as i64)),
+                    ("bytes_wire", JsonValue::Int(res.bytes_wire as i64)),
+                    ("sha256", JsonValue::Str(res.sha256)),
+                    ("elapsed_ms", JsonValue::Int(res.elapsed_ms as i64)),
+                    ("remote_bin", JsonValue::Str(res.remote_bin)),
+                    ("target_serial", JsonValue::Str(res.target_serial)),
+                    ("pid", JsonValue::Int(res.pid as i64)),
+                    ("in_place", JsonValue::Bool(res.in_place)),
+                ]),
+                text,
+            )
+        }
+        Err(e) => CliOutcome::err(format, 1, "inject", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_cli_cc_flag_validation() {
+        let missing = run(&["inject".into(), "--cc".into()]);
+        assert_eq!(missing.exit_code, 2);
+        assert!(missing.stdout.contains("missing value for --cc"));
+
+        let unsafe_cc = run(&[
+            "inject".into(),
+            "--console".into(),
+            "unix:/tmp/nonexistent.sock".into(),
+            "--mode".into(),
+            "src".into(),
+            "--cc".into(),
+            "clang;id".into(),
+        ]);
+        assert_eq!(unsafe_cc.exit_code, 1);
+        assert!(unsafe_cc.stdout.contains("unsafe shell characters"));
+
+        let help = run(&["inject".into(), "--help".into()]);
+        assert_eq!(help.exit_code, 0);
+        assert!(help.stdout.contains("--cc <compiler>"));
     }
 }

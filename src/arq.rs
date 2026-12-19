@@ -24,6 +24,7 @@ pub struct ProbeResult {
     pub payload: String,
     pub noise_bytes: u64,
     pub bad_frames: u64,
+    pub reconnects: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,7 @@ pub struct CmdResult {
     pub is_error: bool,
     pub noise_bytes: u64,
     pub bad_frames: u64,
+    pub reconnects: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +61,7 @@ pub struct TransferResult {
     pub verified: bool,
     pub noise_bytes: u64,
     pub bad_frames: u64,
+    pub reconnects: u32,
     pub elapsed_ms: u64,
 }
 
@@ -171,6 +174,7 @@ impl<T: Transport> SbmcClient<T> {
             self.transport
                 .flush()
                 .map_err(|e| format!("flush failed on attempt {attempt}: {e}"))?;
+            let seen_reconnects = self.transport.reconnect_count();
 
             let attempt_deadline = Instant::now() + retry_timeout;
             while Instant::now() < attempt_deadline {
@@ -221,6 +225,10 @@ impl<T: Transport> SbmcClient<T> {
                             ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                         ) =>
                     {
+                        if self.transport.reconnect_count() > seen_reconnects {
+                            // Reconnected on a fresh serial device: retransmit immediately.
+                            break;
+                        }
                         continue;
                     }
                     Err(e) => {
@@ -272,6 +280,7 @@ impl<T: Transport> SbmcClient<T> {
     ) -> Result<ProbeResult, String> {
         let base_noise = self.decoder.rx_noise_bytes;
         let base_bad = self.decoder.rx_bad_frames;
+        let base_rec = self.transport.reconnect_count();
         let (reply, attempts, rtt_ms) = self.request(
             CH_CTRL,
             MSG_PING,
@@ -287,6 +296,7 @@ impl<T: Transport> SbmcClient<T> {
             payload: String::from_utf8_lossy(&reply.payload).into_owned(),
             noise_bytes: self.decoder.rx_noise_bytes - base_noise,
             bad_frames: self.decoder.rx_bad_frames - base_bad,
+            reconnects: self.transport.reconnect_count().saturating_sub(base_rec),
         })
     }
 
@@ -303,6 +313,7 @@ impl<T: Transport> SbmcClient<T> {
                 cmd.len()
             ));
         }
+        let base_rec = self.transport.reconnect_count();
         if no_reply {
             let seq = self.alloc_seq();
             let req = Frame::new(CH_CTRL, MSG_CMD, 0, seq, 0, cmd.as_bytes().to_vec());
@@ -325,6 +336,7 @@ impl<T: Transport> SbmcClient<T> {
                 is_error: false,
                 noise_bytes: 0,
                 bad_frames: 0,
+                reconnects: self.transport.reconnect_count().saturating_sub(base_rec),
             });
         }
 
@@ -347,6 +359,7 @@ impl<T: Transport> SbmcClient<T> {
             is_error: reply.is_err(),
             noise_bytes: self.decoder.rx_noise_bytes - base_noise,
             bad_frames: self.decoder.rx_bad_frames - base_bad,
+            reconnects: self.transport.reconnect_count().saturating_sub(base_rec),
         })
     }
 
@@ -445,6 +458,7 @@ impl<T: Transport> SbmcClient<T> {
         let start = Instant::now();
         let base_noise = self.decoder.rx_noise_bytes;
         let base_bad = self.decoder.rx_bad_frames;
+        let base_rec = self.transport.reconnect_count();
         let total_crc = crc32(data);
         let total_sha = sha256(data);
         let total_sha_hex = sha256_hex(&total_sha);
@@ -483,6 +497,7 @@ impl<T: Transport> SbmcClient<T> {
         let mut next_idx = 0usize;
         let mut in_flight: Vec<InFlightPut> = Vec::with_capacity(window);
         let mut read_buf = [0u8; 512];
+        let mut seen_reconnects = self.transport.reconnect_count();
 
         while next_idx < chunk_ranges.len() || !in_flight.is_empty() {
             // Fill window up to `window` unacknowledged chunks
@@ -609,6 +624,15 @@ impl<T: Transport> SbmcClient<T> {
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) =>
                 {
+                    let cur_rec = self.transport.reconnect_count();
+                    if cur_rec > seen_reconnects {
+                        seen_reconnects = cur_rec;
+                        // Force immediate retransmission of all unacked slots after device reconnect.
+                        let expired = Instant::now() - retry_timeout;
+                        for slot in &mut in_flight {
+                            slot.sent_at = expired;
+                        }
+                    }
                     continue;
                 }
                 Err(e) => return Err(format!("read failed during XFER_DATA: {e}")),
@@ -684,6 +708,7 @@ impl<T: Transport> SbmcClient<T> {
             verified,
             noise_bytes: self.decoder.rx_noise_bytes - base_noise,
             bad_frames: self.decoder.rx_bad_frames - base_bad,
+            reconnects: self.transport.reconnect_count().saturating_sub(base_rec),
             elapsed_ms: start.elapsed().as_millis() as u64,
         })
     }
@@ -714,6 +739,7 @@ impl<T: Transport> SbmcClient<T> {
         let start = Instant::now();
         let base_noise = self.decoder.rx_noise_bytes;
         let base_bad = self.decoder.rx_bad_frames;
+        let base_rec = self.transport.reconnect_count();
         let mut total_retries = 0u32;
 
         // Query target metadata for end-to-end CRC32 + SHA-256 verification and windowed reads
@@ -735,6 +761,7 @@ impl<T: Transport> SbmcClient<T> {
             let mut next_idx = 0usize;
             let mut in_flight: Vec<InFlightGet> = Vec::with_capacity(window);
             let mut read_buf = [0u8; 512];
+            let mut seen_reconnects = self.transport.reconnect_count();
 
             while next_idx < chunk_ranges.len() || !in_flight.is_empty() {
                 while in_flight.len() < window && next_idx < chunk_ranges.len() {
@@ -876,6 +903,14 @@ impl<T: Transport> SbmcClient<T> {
                             ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                         ) =>
                     {
+                        let cur_rec = self.transport.reconnect_count();
+                        if cur_rec > seen_reconnects {
+                            seen_reconnects = cur_rec;
+                            let expired = Instant::now() - retry_timeout;
+                            for slot in &mut in_flight {
+                                slot.sent_at = expired;
+                            }
+                        }
                         continue;
                     }
                     Err(e) => return Err(format!("read failed during XFER_READ: {e}")),
@@ -948,6 +983,7 @@ impl<T: Transport> SbmcClient<T> {
             verified,
             noise_bytes: self.decoder.rx_noise_bytes - base_noise,
             bad_frames: self.decoder.rx_bad_frames - base_bad,
+            reconnects: self.transport.reconnect_count().saturating_sub(base_rec),
             elapsed_ms: start.elapsed().as_millis() as u64,
         };
         Ok((out, res))

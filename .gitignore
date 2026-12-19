@@ -3,12 +3,17 @@
 
 # C99 target build artifacts
 /target-c99/sbmc-target-demo
+/target-c99/sbmc_target_tty
+/target-c99/sbmc_target_tty_llvm
 /target-c99/test_proto
+/target-c99/test_proto_llvm
 /target-c99/*.o
 
-# QEMU bare-metal build & runtime state
+# QEMU bare-metal & Ubuntu HIL build/runtime state
 /qemu/build/
 /qemu/run/
+*.qcow2
+*.iso
 
 # General build/runtime junk
 *.o
