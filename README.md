@@ -52,7 +52,7 @@ make check-llvm
 make build-release TOOLCHAIN=llvm
 
 # Offline Ubuntu 26.04 QEMU HIL extreme test suite (virgin inject + mid-transfer disconnect/re-enum)
-make test-hil-offline
+SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img make test-hil-offline
 ```
 
 ### 2. Unattended QEMU Dual-COM Auto-Bisect Demo

@@ -53,6 +53,24 @@ LAUNCHER = HIL_DIR / "launch_ubuntu_hil.py"
 DEFAULT_SBMC = REPO_ROOT / "target" / "release" / "sbmc"
 DEFAULT_PAYLOAD_BIN = REPO_ROOT / "target-c99" / "sbmc_target_tty"
 DEFAULT_SRC_DIR = REPO_ROOT / "target-c99"
+ENV_BASE_IMAGE = "SBMC_UBUNTU_IMG"
+
+
+def resolve_base_image(explicit: str | None) -> Path:
+    raw = (explicit or os.environ.get(ENV_BASE_IMAGE, "")).strip()
+    if not raw:
+        raise SystemExit(
+            f"Ubuntu cloud image path is required: pass --base-image <path/to/ubuntu-cloudimg.img> "
+            f"or set {ENV_BASE_IMAGE}=<path> "
+            f"(e.g. {ENV_BASE_IMAGE}=/path/to/ubuntu-26.04-server-cloudimg-amd64.img make test-hil-offline)."
+        )
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise SystemExit(
+            f"Ubuntu base image not found: {path} "
+            f"(pass a valid qcow2 path via --base-image or {ENV_BASE_IMAGE})"
+        )
+    return path
 
 
 def make_raw_pty() -> tuple[int, int, str]:
@@ -240,7 +258,7 @@ class VirtualNullModem:
                 time.sleep(0.01)
 
 
-def test_virgin_inject(sbmc: Path, work_dir: Path) -> dict[str, object]:
+def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str, object]:
     run_dir = work_dir / "virgin-vm"
     results: dict[str, object] = {}
     try:
@@ -248,6 +266,7 @@ def test_virgin_inject(sbmc: Path, work_dir: Path) -> dict[str, object]:
         t0 = time.monotonic()
         _, start_info, _ = run_json([
             sys.executable, str(LAUNCHER), "start",
+            "--base-image", str(base_image),
             "--virgin", "--ctrl-mode", "unix",
             "--run-dir", str(run_dir),
             "--wait-ready", "--replace",
@@ -360,7 +379,7 @@ def test_virgin_inject(sbmc: Path, work_dir: Path) -> dict[str, object]:
     return results
 
 
-def test_extreme_disconnects(sbmc: Path, work_dir: Path) -> dict[str, object]:
+def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str, object]:
     run_dir = work_dir / "disconnect-vm"
     host_link = work_dir / "usb-by-id-host"
     qemu_link = work_dir / "usb-by-id-qemu"
@@ -372,6 +391,7 @@ def test_extreme_disconnects(sbmc: Path, work_dir: Path) -> dict[str, object]:
         print("\n=== TEST 2: Extreme Mid-Transfer Disconnect & Re-enumeration Recovery ===")
         _, start_info, _ = run_json([
             sys.executable, str(LAUNCHER), "start",
+            "--base-image", str(base_image),
             "--ctrl-mode", "serial",
             "--ctrl-device", str(qemu_link),
             "--serial-proxy",
@@ -518,10 +538,16 @@ def test_extreme_disconnects(sbmc: Path, work_dir: Path) -> dict[str, object]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Offline extreme HIL test suite for Serial-BMC + Ubuntu 26.04 QEMU")
     parser.add_argument("--sbmc", default=str(DEFAULT_SBMC), help="Path to sbmc CLI binary")
+    parser.add_argument(
+        "--base-image",
+        default=None,
+        help=f"Read-only Ubuntu cloud qcow2 base image (required unless {ENV_BASE_IMAGE} is set)",
+    )
     parser.add_argument("--work-dir", default="/tmp/sbmc-extreme-hil-test", help="Temporary test working directory")
     parser.add_argument("--json", action="store_true", help="Print final combined summary as JSON")
     args = parser.parse_args()
 
+    base_image = resolve_base_image(args.base_image)
     sbmc = Path(args.sbmc).expanduser().resolve()
     if not sbmc.is_file():
         raise SystemExit(f"sbmc binary not found: {sbmc} (run `cargo build --release`)")
@@ -533,8 +559,8 @@ def main() -> int:
 
     t0 = time.monotonic()
     try:
-        r1 = test_virgin_inject(sbmc, work_dir)
-        r2 = test_extreme_disconnects(sbmc, work_dir)
+        r1 = test_virgin_inject(sbmc, base_image, work_dir)
+        r2 = test_extreme_disconnects(sbmc, base_image, work_dir)
         summary = {
             "ok": True,
             "elapsed_s": round(time.monotonic() - t0, 2),

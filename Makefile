@@ -1,10 +1,11 @@
 .DEFAULT_GOAL := build
 
-PYTHON        ?= python3
-TOOLCHAIN     ?= gcc
-CROSS_COMPILE ?=
-TARGET        ?=
-SYSROOT       ?=
+PYTHON          ?= python3
+TOOLCHAIN       ?= gcc
+CROSS_COMPILE   ?=
+TARGET          ?=
+SYSROOT         ?=
+SBMC_UBUNTU_IMG ?=
 
 C99_MAKE_ARGS := TOOLCHAIN=$(TOOLCHAIN)
 ifneq ($(strip $(CROSS_COMPILE)),)
@@ -54,4 +55,4 @@ bisect: build-release
 	$(PYTHON) qemu/run_bisect.py
 
 test-hil-offline: build-release
-	$(PYTHON) qemu/ubuntu_hil/test_extreme_hil.py
+	$(PYTHON) qemu/ubuntu_hil/test_extreme_hil.py $(if $(strip $(SBMC_UBUNTU_IMG)),--base-image "$(SBMC_UBUNTU_IMG)",)

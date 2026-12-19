@@ -7,10 +7,12 @@ physical USB-UART bridge such as the ESP32-S3 dual-USB bridge (`--ctrl-mode seri
 
 ## Safety & Architecture
 
-- **Read-only base image**: `~/Downloads/ubuntu-26.04-server-cloudimg-amd64.img`
-  (override via `--base-image <path>`) is NEVER written to. Every `start` creates a copy-on-write qcow2 overlay
-  (`overlay.qcow2`) and NoCloud cloud-init `seed.iso` (`CIDATA`, via `xorriso`)
-  inside `--run-dir` (default `/tmp/sbmc-ubuntu-hil`).
+- **Read-only base image (explicit input contract)**: Provide an Ubuntu Server
+  cloud qcow2 image via `--base-image <path>` or `SBMC_UBUNTU_IMG=<path>` (the
+  launcher fails fast if neither is set, and NEVER writes to the base image).
+  Every `start` creates a copy-on-write qcow2 overlay (`overlay.qcow2`) and
+  NoCloud cloud-init `seed.iso` (`CIDATA`, via `xorriso`) inside `--run-dir`
+  (default `/tmp/sbmc-ubuntu-hil`).
 - **Dual-COM + QMP wiring**:
   - `COM1` (`/dev/ttyS0`): Linux serial console (`console=ttyS0,115200n8`) ->
     `unix:<run_dir>/console.sock` (teed to `<run_dir>/console.log` via QEMU
@@ -18,7 +20,8 @@ physical USB-UART bridge such as the ESP32-S3 dual-USB bridge (`--ctrl-mode seri
   - `COM2` (`/dev/ttyS1`): `SBMC/1` control plane (`serial-getty@ttyS1.service` is
     explicitly masked and stopped so `agetty` never touches `/dev/ttyS1`):
     - `--ctrl-mode unix` (default): `unix:<run_dir>/ctrl.sock`
-    - `--ctrl-mode serial --ctrl-device /dev/serial/by-id/...`: bridged by
+    - `--ctrl-mode serial --ctrl-device /dev/serial/by-id/...` (or env
+      `SBMC_CTRL_DEVICE`; required in `serial` mode): bridged by
       default through `serial_proxy.py` (`--serial-proxy`, disable with
       `--no-serial-proxy`) so QEMU survives both USB unplug/re-enumeration
       (`ttyACM0` -> `ttyACM2` behind `/dev/serial/by-id/...`) and QMP
@@ -40,6 +43,8 @@ physical USB-UART bridge such as the ESP32-S3 dual-USB bridge (`--ctrl-mode seri
 No host USB/serial devices are touched:
 
 ```bash
+export SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img
+
 # Start VM and wait until sbmc-responder.service is active on /dev/ttyS1
 python3 qemu/ubuntu_hil/launch_ubuntu_hil.py start \
   --ctrl-mode unix --run-dir /tmp/sbmc-ubuntu-hil --wait-ready
@@ -78,6 +83,7 @@ Use `/dev/serial/by-id/...` paths so both `serial_proxy.py` (QEMU side) and
 and kernel `ttyACM*` re-enumeration:
 
 ```bash
+export SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img
 QEMU_DEV=/dev/serial/by-id/<your-usb-uart-ch343-if00>
 HOST_DEV=/dev/serial/by-id/<your-esp32-native-usb-if00>
 
@@ -108,6 +114,7 @@ bootstrap `sbmc_target_tty` over raw serial console (`ttyS0`):
 
 ```bash
 python3 qemu/ubuntu_hil/launch_ubuntu_hil.py start \
+  --base-image /path/to/ubuntu-26.04-server-cloudimg-amd64.img \
   --virgin --ctrl-mode unix --run-dir /tmp/sbmc-virgin --wait-ready
 
 ./target/release/sbmc --json inject \
@@ -130,7 +137,9 @@ Runs fully offline (no `/dev/ttyACM*` touched) to verify:
    - 800 ms QEMU QMP `chardev-change` (`ctrl` -> `null` -> `ctrl.sock`) blackout
 
 ```bash
-python3 qemu/ubuntu_hil/test_extreme_hil.py
+SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img python3 qemu/ubuntu_hil/test_extreme_hil.py
+# Or via top-level Makefile:
+SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img make test-hil-offline
 ```
 
 ## Shell Execution (`--enable-exec`) & Large-File Primitives

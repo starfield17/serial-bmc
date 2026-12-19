@@ -36,9 +36,9 @@ REPO_ROOT = HIL_DIR.parent.parent
 TARGET_C99_DIR = REPO_ROOT / "target-c99"
 SERIAL_PROXY_SCRIPT = HIL_DIR / "serial_proxy.py"
 
-DEFAULT_BASE_IMAGE = Path.home() / "Downloads" / "ubuntu-26.04-server-cloudimg-amd64.img"
+ENV_BASE_IMAGE = "SBMC_UBUNTU_IMG"
+ENV_CTRL_DEVICE = "SBMC_CTRL_DEVICE"
 DEFAULT_RUN_DIR = Path("/tmp/sbmc-ubuntu-hil")
-DEFAULT_CTRL_DEVICE = Path("/dev/ttyACM0")
 DEFAULT_BAUD = 115200
 DEFAULT_MEMORY_MB = 1024
 DEFAULT_CPUS = 2
@@ -202,6 +202,33 @@ def wait_for_guest_ready(
         time.sleep(0.25)
     sentinel = f"{VIRGIN_READY_SENTINEL} + login:" if virgin else READY_SENTINEL
     return False, f"Timed out after {timeout:.1f}s waiting for {sentinel} in {console_log}"
+
+
+def resolve_base_image(explicit: str | None) -> Path:
+    raw = (explicit or os.environ.get(ENV_BASE_IMAGE, "")).strip()
+    if not raw:
+        raise SystemExit(
+            f"Ubuntu cloud image path is required: pass --base-image <path/to/ubuntu-cloudimg.img> "
+            f"or set {ENV_BASE_IMAGE}=<path>."
+        )
+    path = Path(raw).expanduser().resolve()
+    if not path.is_file():
+        raise SystemExit(
+            f"Ubuntu base image not found: {path} "
+            f"(pass a valid qcow2 path via --base-image or {ENV_BASE_IMAGE})"
+        )
+    return path
+
+
+def resolve_ctrl_device(explicit: str | None) -> Path:
+    raw = (explicit or os.environ.get(ENV_CTRL_DEVICE, "")).strip()
+    if not raw:
+        raise SystemExit(
+            f"--ctrl-mode serial requires an explicit serial device: pass --ctrl-device <path> "
+            f"(e.g. /dev/serial/by-id/...) or set {ENV_CTRL_DEVICE}=<path>."
+        )
+    # Preserve symlink paths like /dev/serial/by-id/... so serial_proxy tracks re-enumeration!
+    return Path(raw).expanduser()
 
 
 def resolve_responder_bin(explicit: str | None, no_build: bool = False) -> Path:
@@ -570,7 +597,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 return 1
             cmd_stop(argparse.Namespace(run_dir=str(run_dir), clean=False, quiet=True))
 
-    base_image = Path(args.base_image).expanduser().resolve()
+    base_image = resolve_base_image(args.base_image)
     virgin = bool(args.virgin)
 
     responder_bin: Path | None = None
@@ -587,8 +614,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     use_serial_proxy = (ctrl_mode == "serial") and (not args.no_serial_proxy)
     ctrl_device: Path | None = None
     if ctrl_mode == "serial":
-        # Preserve symlink paths like /dev/serial/by-id/... so serial_proxy tracks re-enumeration!
-        ctrl_device = Path(args.ctrl_device).expanduser()
+        ctrl_device = resolve_ctrl_device(args.ctrl_device)
         if use_serial_proxy:
             validate_host_serial(ctrl_device, args.baud)
         else:
@@ -927,7 +953,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if ctrl_mode == "unix":
         ctrl_ep = str(state.get("ctrl", f"unix:{ctrl_sock}"))
     else:
-        ctrl_ep = str(state.get("ctrl", f"serial:{state.get('ctrl_device', DEFAULT_CTRL_DEVICE)}"))
+        dev = state.get("ctrl_device")
+        ctrl_ep = str(state.get("ctrl", f"serial:{dev}" if dev else ""))
 
     guest_ready, guest_failed = check_console_status(console_log, virgin=virgin)
 
@@ -1029,10 +1056,18 @@ def main() -> int:
 
     p_start = sub.add_parser("start", help="Create overlay + seed ISO and launch Ubuntu 26.04 HIL VM")
     p_start.add_argument("--run-dir", default=str(DEFAULT_RUN_DIR), help="Runtime directory for overlay, seed ISO, sockets, logs")
-    p_start.add_argument("--base-image", default=str(DEFAULT_BASE_IMAGE), help="Read-only Ubuntu 26.04 qcow2 base image")
+    p_start.add_argument(
+        "--base-image",
+        default=None,
+        help=f"Read-only Ubuntu cloud qcow2 base image (required unless {ENV_BASE_IMAGE} is set)",
+    )
     p_start.add_argument("--virgin", action="store_true", help="Boot clean Ubuntu 26.04 without pre-installing sbmc-responder (for `sbmc inject`)")
     p_start.add_argument("--ctrl-mode", choices=("unix", "serial"), default="unix", help="COM2 (ttyS1) transport: unix socket or host physical serial")
-    p_start.add_argument("--ctrl-device", default=str(DEFAULT_CTRL_DEVICE), help="Host serial device or /dev/serial/by-id/... when --ctrl-mode serial")
+    p_start.add_argument(
+        "--ctrl-device",
+        default=None,
+        help=f"Host serial device or /dev/serial/by-id/... when --ctrl-mode serial (required unless {ENV_CTRL_DEVICE} is set)",
+    )
     p_start.add_argument("--serial-proxy", action="store_true", help="Bridge ctrl.sock <-> ctrl-device via reconnectable serial_proxy.py (default in serial mode)")
     p_start.add_argument("--no-serial-proxy", action="store_true", help="Disable serial_proxy.py and attach QEMU directly to --ctrl-device")
     p_start.add_argument("--host-ctrl", default=None, help="Override exported SBMC_CTRL (e.g. serial:/dev/ttyACM1@115200 when bridging via ESP32-S3)")
