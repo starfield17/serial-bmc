@@ -642,14 +642,33 @@ pub fn run_inject(cfg: &InjectConfig) -> Result<InjectResult, String> {
         deadline,
     )?;
 
-    // Ensure remote_bin parent dir exists.
-    let prep_marker = format!("__SBMC_PREP_{nonce}__:");
-    let mark_pos = sess.buf.len();
-    let _ = sess.write_cmd(&format!(
-        "mkdir -p \"$(dirname '{}')\" 2>/dev/null; printf '%s%s:%s\\n' '__SBMC_PREP_' '{nonce}__' \"$?\"\n",
+    // Switch into a clean, line-editor-free POSIX /bin/sh with echo disabled so
+    // interactive shells (e.g. zsh ZLE / oh-my-zsh, fish, readline bracketed-paste)
+    // do not flood the low-speed serial line with ANSI redraws during heredoc streaming.
+    // Retry the probe command because shells like zsh may flush unread tty input
+    // (TCSAFLUSH) while tearing down their line editor during `exec`.
+    let sh_marker = format!("__SBMC_SH_{nonce}__:");
+    let enter_sh = if cfg.in_place {
+        "exec env PS1='' PS2='' TERM=dumb /bin/sh\n"
+    } else {
+        "env PS1='' PS2='' TERM=dumb /bin/sh\n"
+    };
+    let _ = sess.write_cmd(enter_sh)?;
+    let sh_probe = format!(
+        "\nstty -echo 2>/dev/null || true; mkdir -p \"$(dirname '{}')\" 2>/dev/null; printf '%s%s:%s\\n' '__SBMC_SH_' '{nonce}__' \"$?\"\n",
         cfg.remote_bin
-    ))?;
-    let _ = sess.wait_for_marker_line(&prep_marker, mark_pos, deadline)?;
+    );
+    thread::sleep(Duration::from_millis(350));
+    loop {
+        let sh_pos = sess.buf.len();
+        let _ = sess.write_cmd(&sh_probe)?;
+        let step_deadline = (Instant::now() + Duration::from_millis(2000)).min(deadline);
+        match sess.wait_for_marker_line(&sh_marker, sh_pos, step_deadline) {
+            Ok(_) => break,
+            Err(e) if Instant::now() >= deadline => return Err(e),
+            Err(_) => continue,
+        }
+    }
 
     // 2. Stream base64 payload into heredoc & verify SHA-256.
     let bytes_wire = match cfg.mode {
@@ -762,11 +781,13 @@ pub fn run_inject(cfg: &InjectConfig) -> Result<InjectResult, String> {
             .ok_or_else(|| format!("malformed launch pid reply: '{reply}'"))?;
         let alive_val = parts.next().unwrap_or("0");
         if alive_val != "1" {
+            let _ = sess.write_cmd("stty echo 2>/dev/null || true; exit\n");
             return Err(format!(
                 "injected responder exited immediately (pid={pid_val}, target_serial={})",
                 cfg.target_serial
             ));
         }
+        let _ = sess.write_cmd("stty echo 2>/dev/null || true; exit\n");
         (pid_val, cfg.target_serial.clone())
     };
 
