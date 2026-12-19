@@ -9,7 +9,7 @@
 /target-c99/test_proto_llvm
 /target-c99/*.o
 
-# QEMU bare-metal & Ubuntu HIL build/runtime state
+# QEMU bare-metal & Linux HIL build/runtime state
 /qemu/build/
 /qemu/run/
 *.qcow2

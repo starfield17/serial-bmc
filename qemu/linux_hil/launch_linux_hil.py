@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Launch and manage an Ubuntu 26.04 Server QEMU HIL VM for Serial-BMC (SBMC/1).
+"""Launch and manage a distro-agnostic Linux cloud-image QEMU HIL VM for Serial-BMC (SBMC/1).
 
-Creates a non-destructive qcow2 backing overlay over the read-only Ubuntu 26.04
-cloud image and a NoCloud cloud-init seed ISO, wired to dual COM ports + QMP:
+Works with any NoCloud cloud-init x86_64 Linux cloud image (e.g. Debian, Ubuntu,
+Fedora Cloud). Creates a non-destructive qcow2 backing overlay over the read-only
+base image and a NoCloud cloud-init seed ISO, wired to dual COM ports + QMP:
 
   - COM1 (/dev/ttyS0): Linux serial console -> unix:<run_dir>/console.sock
   - COM2 (/dev/ttyS1): SBMC/1 control link  -> unix:<run_dir>/ctrl.sock
@@ -11,7 +12,7 @@ cloud image and a NoCloud cloud-init seed ISO, wired to dual COM ports + QMP:
   - QMP (OOB control): QEMU Machine Protocol -> unix:<run_dir>/qmp.sock
 
 Supports both pre-provisioned mode (auto-starting target-c99/sbmc_target_tty on
-/dev/ttyS1 with --enable-exec) and --virgin mode (clean Ubuntu 26.04 without any
+/dev/ttyS1 with --enable-exec) and --virgin mode (clean Linux guest without any
 pre-installed responder, for bootstrapping via `sbmc inject`).
 """
 
@@ -36,9 +37,13 @@ REPO_ROOT = HIL_DIR.parent.parent
 TARGET_C99_DIR = REPO_ROOT / "target-c99"
 SERIAL_PROXY_SCRIPT = HIL_DIR / "serial_proxy.py"
 
-ENV_BASE_IMAGE = "SBMC_UBUNTU_IMG"
+ENV_BASE_IMAGE = "SBMC_GUEST_IMG"
 ENV_CTRL_DEVICE = "SBMC_CTRL_DEVICE"
-DEFAULT_RUN_DIR = Path("/tmp/sbmc-ubuntu-hil")
+DEFAULT_RUN_DIR = Path("/tmp/sbmc-linux-hil")
+DEFAULT_HOSTNAME = "sbmc-guest"
+DEFAULT_USER = "sbmc"
+DEFAULT_PASSWORD = "sbmc"
+DEFAULT_BANNER = "sbmc-linux-guest"
 DEFAULT_BAUD = 115200
 DEFAULT_MEMORY_MB = 1024
 DEFAULT_CPUS = 2
@@ -116,7 +121,6 @@ def qmp_call_sequence(qmp_path: Path, commands: list[dict[str, object]], timeout
                     continue
                 return obj
 
-        # Greeting
         greeting = reader.readline()
         if not greeting or '"QMP"' not in greeting:
             raise OSError(f"Unexpected QMP greeting: {greeting!r}")
@@ -208,14 +212,14 @@ def resolve_base_image(explicit: str | None) -> Path:
     raw = (explicit or os.environ.get(ENV_BASE_IMAGE, "")).strip()
     if not raw:
         raise SystemExit(
-            f"Ubuntu cloud image path is required: pass --base-image <path/to/ubuntu-cloudimg.img> "
-            f"or set {ENV_BASE_IMAGE}=<path>."
+            f"Linux cloud image path is required: pass --base-image /path/to/linux-cloudimg.qcow2 "
+            f"or set {ENV_BASE_IMAGE}=/path/to/linux-cloudimg.qcow2."
         )
     path = Path(raw).expanduser().resolve()
     if not path.is_file():
         raise SystemExit(
-            f"Ubuntu base image not found: {path} "
-            f"(pass a valid qcow2 path via --base-image or {ENV_BASE_IMAGE})"
+            f"Guest base image not found: {path} "
+            f"(pass a valid cloud-init image via --base-image or {ENV_BASE_IMAGE})"
         )
     return path
 
@@ -295,27 +299,40 @@ def configure_host_serial(device: Path, baud: int) -> None:
         os.close(fd)
 
 
-def build_responder_exec_args(baud: int, enable_exec: bool, override_args: str | None) -> str:
+def build_responder_exec_args(
+    baud: int,
+    banner: str,
+    enable_exec: bool,
+    override_args: str | None,
+) -> str:
     if override_args is not None:
         return override_args.strip()
-    parts = ["--serial", "/dev/ttyS1", "--baud", str(baud), "--banner", "sbmc-ubuntu-26.04"]
+    parts = ["--serial", "/dev/ttyS1", "--baud", str(baud), "--banner", banner]
     if enable_exec:
         parts.append("--enable-exec")
     return " ".join(shlex.quote(p) for p in parts)
 
 
-def render_user_data(responder_exec_args: str | None, virgin: bool) -> str:
-    grub_cfg = 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0,115200n8"'
+def render_user_data(
+    hostname: str,
+    user: str,
+    password: str,
+    responder_exec_args: str | None,
+    virgin: bool,
+) -> str:
+    y_host = json.dumps(hostname)
+    y_user = json.dumps(user)
+    y_pass = json.dumps(password)
 
-    if virgin:
-        return f"""#cloud-config
-hostname: sbmc-ubuntu
+    common_header = f"""#cloud-config
+hostname: {y_host}
 manage_etc_hosts: true
+ssh_pwauth: true
 users:
-  - name: ubuntu
-    plain_text_passwd: ubuntu
+  - name: {y_user}
+    plain_text_passwd: {y_pass}
     lock_passwd: false
-    groups: [sudo, dialout]
+    groups: [dialout]
     sudo: ALL=(ALL) NOPASSWD:ALL
     shell: /bin/bash
 chpasswd:
@@ -324,18 +341,19 @@ bootcmd:
   - ln -sf /dev/null /etc/systemd/system/serial-getty@ttyS1.service
   - systemctl mask serial-getty@ttyS1.service || true
   - systemctl stop serial-getty@ttyS1.service || true
-write_files:
-  - path: /etc/default/grub.d/60-sbmc-console.cfg
-    permissions: '0644'
-    content: |
-      {grub_cfg}
-runcmd:
+"""
+
+    if virgin:
+        return common_header + f"""runcmd:
   - |
     set -eu
     ln -sf /dev/null /etc/systemd/system/serial-getty@ttyS1.service
     systemctl mask serial-getty@ttyS1.service || true
     systemctl stop serial-getty@ttyS1.service || true
-    echo "[sbmc-hil] virgin Ubuntu 26.04 ready (no responder installed)" > /dev/ttyS0
+    if [ -d /etc/default/grub.d ]; then
+      printf 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0,115200n8"\\n' > /etc/default/grub.d/60-sbmc-console.cfg
+    fi
+    echo "[sbmc-hil] virgin Linux guest ready (no responder installed)" > /dev/ttyS0
     echo "{VIRGIN_READY_SENTINEL}" > /dev/ttyS0
 """
 
@@ -351,7 +369,7 @@ runcmd:
         "[Service]\n"
         "Type=simple\n"
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-        "WorkingDirectory=/home/ubuntu\n"
+        "WorkingDirectory=/tmp\n"
         "ExecStartPre=/bin/sh -c 'systemctl stop serial-getty@ttyS1.service 2>/dev/null || true'\n"
         f"ExecStart={exec_line}\n"
         "ExecStartPost=-/bin/sh -c 'echo \"[sbmc-hil] sbmc-responder started on /dev/ttyS1\" > /dev/ttyS0'\n"
@@ -365,27 +383,7 @@ runcmd:
     )
     indented_unit = "\n".join(f"      {line}" if line else "" for line in unit_content.splitlines())
 
-    return f"""#cloud-config
-hostname: sbmc-ubuntu
-manage_etc_hosts: true
-users:
-  - name: ubuntu
-    plain_text_passwd: ubuntu
-    lock_passwd: false
-    groups: [sudo, dialout]
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    shell: /bin/bash
-chpasswd:
-  expire: false
-bootcmd:
-  - ln -sf /dev/null /etc/systemd/system/serial-getty@ttyS1.service
-  - systemctl mask serial-getty@ttyS1.service || true
-  - systemctl stop serial-getty@ttyS1.service || true
-write_files:
-  - path: /etc/default/grub.d/60-sbmc-console.cfg
-    permissions: '0644'
-    content: |
-      {grub_cfg}
+    return common_header + f"""write_files:
   - path: /etc/systemd/system/sbmc-responder.service
     permissions: '0644'
     content: |
@@ -396,8 +394,11 @@ runcmd:
     ln -sf /dev/null /etc/systemd/system/serial-getty@ttyS1.service
     systemctl mask serial-getty@ttyS1.service || true
     systemctl stop serial-getty@ttyS1.service || true
+    if [ -d /etc/default/grub.d ]; then
+      printf 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0,115200n8"\\n' > /etc/default/grub.d/60-sbmc-console.cfg
+    fi
     mkdir -p /mnt/cidata
-    mount -o ro LABEL=CIDATA /mnt/cidata
+    mount -o ro LABEL=CIDATA /mnt/cidata 2>/dev/null || mount -o ro /dev/disk/by-label/CIDATA /mnt/cidata 2>/dev/null || mount -o ro /dev/disk/by-label/cidata /mnt/cidata
     install -m 0755 /mnt/cidata/sbmc-responder /usr/local/bin/sbmc-responder
     umount /mnt/cidata
     rmdir /mnt/cidata
@@ -416,6 +417,9 @@ runcmd:
 
 def build_seed_iso(
     run_dir: Path,
+    hostname: str,
+    user: str,
+    password: str,
     responder_bin: Path | None,
     responder_exec_args: str | None,
     instance_id: str,
@@ -427,7 +431,7 @@ def build_seed_iso(
     seed_dir.mkdir(parents=True, exist_ok=True)
 
     (seed_dir / "meta-data").write_text(
-        f"instance-id: {instance_id}\nlocal-hostname: sbmc-ubuntu\n",
+        f"instance-id: {instance_id}\nlocal-hostname: {hostname}\n",
         encoding="utf-8",
     )
     net_cfg = (
@@ -441,7 +445,13 @@ def build_seed_iso(
     )
     (seed_dir / "network-config").write_text(net_cfg, encoding="utf-8")
     (seed_dir / "user-data").write_text(
-        render_user_data(responder_exec_args, virgin=virgin),
+        render_user_data(
+            hostname=hostname,
+            user=user,
+            password=password,
+            responder_exec_args=responder_exec_args,
+            virgin=virgin,
+        ),
         encoding="utf-8",
     )
     if not virgin:
@@ -483,10 +493,26 @@ def build_seed_iso(
     return seed_iso
 
 
+def detect_backing_format(qemu_img: str, base_image: Path) -> str:
+    res = subprocess.run(
+        [qemu_img, "info", "--output=json", str(base_image)],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            fmt = json.loads(res.stdout).get("format")
+            if isinstance(fmt, str) and fmt:
+                return fmt
+        except json.JSONDecodeError:
+            pass
+    return "qcow2"
+
+
 def create_overlay(base_image: Path, overlay_path: Path, keep_overlay: bool) -> Path:
     base_resolved = base_image.expanduser().resolve()
     if not base_resolved.is_file():
-        raise SystemExit(f"Ubuntu base image not found: {base_resolved}")
+        raise SystemExit(f"Guest base image not found: {base_resolved}")
     overlay_resolved = overlay_path.resolve()
     if overlay_resolved == base_resolved:
         raise SystemExit("Refusing to write overlay over the read-only base image")
@@ -501,12 +527,13 @@ def create_overlay(base_image: Path, overlay_path: Path, keep_overlay: bool) -> 
     if not qemu_img:
         raise SystemExit("`qemu-img` not found in PATH")
 
+    backing_fmt = detect_backing_format(qemu_img, base_resolved)
     res = subprocess.run(
         [
             qemu_img,
             "create",
             "-f", "qcow2",
-            "-F", "qcow2",
+            "-F", backing_fmt,
             "-b", str(base_resolved),
             str(overlay_resolved),
         ],
@@ -564,7 +591,6 @@ def start_serial_proxy(
                 pass
         time.sleep(0.05)
 
-    # Still running (e.g., waiting on serial device); keep alive if healthy or fail if dead
     if proc.poll() is not None:
         err = proxy_log.read_text(errors="replace").strip()
         raise RuntimeError(f"serial_proxy failed to connect: {err}")
@@ -606,6 +632,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         responder_bin = resolve_responder_bin(args.responder_bin, no_build=args.no_build)
         responder_exec_args = build_responder_exec_args(
             baud=args.baud,
+            banner=args.banner,
             enable_exec=not args.no_enable_exec,
             override_args=args.responder_args,
         )
@@ -625,9 +652,12 @@ def cmd_start(args: argparse.Namespace) -> int:
         overlay_path=run_dir / "overlay.qcow2",
         keep_overlay=args.keep_overlay,
     )
-    instance_id = f"sbmc-ubuntu-{'virgin-' if virgin else ''}{int(time.time())}"
+    instance_id = f"{args.hostname}-{'virgin-' if virgin else ''}{int(time.time())}"
     seed_iso = build_seed_iso(
         run_dir=run_dir,
+        hostname=args.hostname,
+        user=args.user,
+        password=args.password,
         responder_bin=responder_bin,
         responder_exec_args=responder_exec_args,
         instance_id=instance_id,
@@ -703,7 +733,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if args.foreground:
         if use_serial_proxy:
             raise SystemExit("--foreground cannot be combined with --serial-proxy (pass --no-serial-proxy)")
-        print(f"Launching Ubuntu 26.04 HIL QEMU foreground in {run_dir}...", file=sys.stderr)
+        print(f"Launching Linux HIL QEMU foreground in {run_dir}...", file=sys.stderr)
         print(f"  SBMC_CONSOLE={console_endpoint}", file=sys.stderr)
         print(f"  SBMC_CTRL={ctrl_endpoint}", file=sys.stderr)
         print(f"  SBMC_QMP={qmp_endpoint}", file=sys.stderr)
@@ -784,6 +814,9 @@ def cmd_start(args: argparse.Namespace) -> int:
         "pid": proc.pid,
         "kvm": use_kvm,
         "virgin": virgin,
+        "hostname": args.hostname,
+        "user": args.user,
+        "banner": args.banner if not virgin else None,
         "run_dir": str(run_dir),
         "base_image": str(base_image),
         "overlay": str(overlay_path),
@@ -963,6 +996,8 @@ def cmd_status(args: argparse.Namespace) -> int:
         "running": running,
         "pid": pid,
         "virgin": virgin,
+        "hostname": state.get("hostname"),
+        "user": state.get("user"),
         "run_dir": str(run_dir),
         "ctrl_mode": ctrl_mode,
         "ctrl_device": state.get("ctrl_device"),
@@ -1050,18 +1085,22 @@ def cmd_chardev_blackout(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Ubuntu 26.04 Server QEMU Hardware-in-the-Loop (HIL) launcher for Serial-BMC",
+        description="Distro-agnostic Linux cloud-image QEMU Hardware-in-the-Loop (HIL) launcher for Serial-BMC",
     )
     sub = parser.add_subparsers(dest="action", required=True)
 
-    p_start = sub.add_parser("start", help="Create overlay + seed ISO and launch Ubuntu 26.04 HIL VM")
+    p_start = sub.add_parser("start", help="Create overlay + seed ISO and launch Linux cloud-image HIL VM")
     p_start.add_argument("--run-dir", default=str(DEFAULT_RUN_DIR), help="Runtime directory for overlay, seed ISO, sockets, logs")
     p_start.add_argument(
         "--base-image",
         default=None,
-        help=f"Read-only Ubuntu cloud qcow2 base image (required unless {ENV_BASE_IMAGE} is set)",
+        help=f"Read-only cloud-init Linux qcow2/raw base image (required unless {ENV_BASE_IMAGE} is set)",
     )
-    p_start.add_argument("--virgin", action="store_true", help="Boot clean Ubuntu 26.04 without pre-installing sbmc-responder (for `sbmc inject`)")
+    p_start.add_argument("--hostname", default=DEFAULT_HOSTNAME, help=f"Guest hostname (default: {DEFAULT_HOSTNAME})")
+    p_start.add_argument("--user", default=DEFAULT_USER, help=f"Guest login username (default: {DEFAULT_USER})")
+    p_start.add_argument("--password", default=DEFAULT_PASSWORD, help=f"Guest login password (default: {DEFAULT_PASSWORD})")
+    p_start.add_argument("--banner", default=DEFAULT_BANNER, help=f"SBMC responder banner string (default: {DEFAULT_BANNER})")
+    p_start.add_argument("--virgin", action="store_true", help="Boot clean Linux guest without pre-installing sbmc-responder (for `sbmc inject`)")
     p_start.add_argument("--ctrl-mode", choices=("unix", "serial"), default="unix", help="COM2 (ttyS1) transport: unix socket or host physical serial")
     p_start.add_argument(
         "--ctrl-device",
@@ -1070,7 +1109,7 @@ def main() -> int:
     )
     p_start.add_argument("--serial-proxy", action="store_true", help="Bridge ctrl.sock <-> ctrl-device via reconnectable serial_proxy.py (default in serial mode)")
     p_start.add_argument("--no-serial-proxy", action="store_true", help="Disable serial_proxy.py and attach QEMU directly to --ctrl-device")
-    p_start.add_argument("--host-ctrl", default=None, help="Override exported SBMC_CTRL (e.g. serial:/dev/ttyACM1@115200 when bridging via ESP32-S3)")
+    p_start.add_argument("--host-ctrl", default=None, help="Override exported SBMC_CTRL (e.g. serial:/dev/ttyACM1@115200 when bridging via ESP32)")
     p_start.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="Serial baud rate for COM2 responder and host TTY init (default: 115200)")
     p_start.add_argument("--responder-bin", default=None, help="Path to compiled target-c99 TTY responder binary (default: target-c99/sbmc_target_tty)")
     p_start.add_argument("--no-build", action="store_true", help="Do not invoke `make -C target-c99 sbmc_target_tty` if binary is missing")

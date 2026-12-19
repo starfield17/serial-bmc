@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Offline extreme HIL test suite for Ubuntu 26.04 QEMU + Serial-BMC (SBMC/1).
+"""Offline extreme HIL test suite for any cloud-init Linux QEMU guest + Serial-BMC (SBMC/1).
 
 Runs completely offline using local Unix sockets and virtual PTY null-modem
 cables (NEVER touches /dev/ttyACM* hardware devices):
 
-  1. Virgin Ubuntu 26.04 `sbmc inject`:
-     - Boots Ubuntu 26.04 with `--virgin` (no pre-installed responder).
+  1. Virgin Linux `sbmc inject`:
+     - Boots the cloud-init Linux image with `--virgin` (no pre-installed responder).
      - Proves `ctrl.sock` has no active responder before injection.
      - Injects `target-c99/sbmc_target_tty` over raw serial console (`ttyS0`)
-       via `sbmc inject --mode bin --user ubuntu --password ubuntu --enable-exec`.
+       via `sbmc inject --mode bin --user sbmc --password sbmc --enable-exec`.
      - Immediately verifies `sh uname -a` and 4 KiB binary `put --verify` + `get`
        over `ctrl.sock` (COM2 / `/dev/ttyS1`), plus checks `--mode src`.
 
   2. Extreme Mid-Transfer Disconnect & Re-enumeration Recovery:
      - Wires host `sbmc` <-> `<host-by-id>` <-> 115200 bps virtual null-modem
-       <-> `<qemu-by-id>` <-> `serial_proxy.py` <-> QEMU `ctrl.sock` <-> Ubuntu
-       26.04 `/dev/ttyS1`.
+       <-> `<qemu-by-id>` <-> `serial_proxy.py` <-> QEMU `ctrl.sock` <-> Linux
+       guest `/dev/ttyS1`.
      - Subtest 2a (Host-side USB unplug & re-enumeration): forcibly kills the
        host-side PTY and unlinks `<host-by-id>` for 800 ms mid-transfer, then
        re-enumerates at a strictly DIFFERENT `/dev/pts/M` path.
@@ -49,26 +49,26 @@ from pathlib import Path
 
 HIL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = HIL_DIR.parent.parent
-LAUNCHER = HIL_DIR / "launch_ubuntu_hil.py"
+LAUNCHER = HIL_DIR / "launch_linux_hil.py"
 DEFAULT_SBMC = REPO_ROOT / "target" / "release" / "sbmc"
 DEFAULT_PAYLOAD_BIN = REPO_ROOT / "target-c99" / "sbmc_target_tty"
 DEFAULT_SRC_DIR = REPO_ROOT / "target-c99"
-ENV_BASE_IMAGE = "SBMC_UBUNTU_IMG"
+ENV_BASE_IMAGE = "SBMC_GUEST_IMG"
 
 
 def resolve_base_image(explicit: str | None) -> Path:
     raw = (explicit or os.environ.get(ENV_BASE_IMAGE, "")).strip()
     if not raw:
         raise SystemExit(
-            f"Ubuntu cloud image path is required: pass --base-image <path/to/ubuntu-cloudimg.img> "
-            f"or set {ENV_BASE_IMAGE}=<path> "
-            f"(e.g. {ENV_BASE_IMAGE}=/path/to/ubuntu-26.04-server-cloudimg-amd64.img make test-hil-offline)."
+            f"Linux cloud image path is required: pass --base-image /path/to/linux-cloudimg.qcow2 "
+            f"or set {ENV_BASE_IMAGE}=/path/to/linux-cloudimg.qcow2 "
+            f"(e.g. {ENV_BASE_IMAGE}=/path/to/linux-cloudimg.qcow2 make test-hil-offline)."
         )
     path = Path(raw).expanduser().resolve()
     if not path.is_file():
         raise SystemExit(
-            f"Ubuntu base image not found: {path} "
-            f"(pass a valid qcow2 path via --base-image or {ENV_BASE_IMAGE})"
+            f"Guest base image not found: {path} "
+            f"(pass a valid cloud-init image via --base-image or {ENV_BASE_IMAGE})"
         )
     return path
 
@@ -149,14 +149,12 @@ class VirtualNullModem:
         self._attach_side("qemu")
 
     def _attach_side(self, side: str, hold_old_pts: str | None = None) -> str:
-        # Optionally hold a dummy PTY open so the kernel allocates a strictly new /dev/pts/N
         dummy_pair: tuple[int, int] | None = None
         m, s, name = make_raw_pty()
         if hold_old_pts and name == hold_old_pts:
             dummy_pair = (m, s)
             m, s, name = make_raw_pty()
         if dummy_pair is not None:
-            # Close dummy right after allocating the new pts so pts numbers stay distinct
             os.close(dummy_pair[0])
             os.close(dummy_pair[1])
 
@@ -211,7 +209,6 @@ class VirtualNullModem:
         self.unplug_side("qemu")
 
     def _loop(self) -> None:
-        # Simple 10ms tick token bucket to emulate realistic 115200 bps wire speed
         chunk_cap = max(64, int(self.bytes_per_sec * 0.01))
         while not self._stop.is_set():
             with self._lock:
@@ -258,22 +255,32 @@ class VirtualNullModem:
                 time.sleep(0.01)
 
 
-def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str, object]:
+def test_virgin_inject(
+    sbmc: Path,
+    base_image: Path,
+    hostname: str,
+    user: str,
+    password: str,
+    work_dir: Path,
+) -> dict[str, object]:
     run_dir = work_dir / "virgin-vm"
     results: dict[str, object] = {}
     try:
-        print("\n=== TEST 1: Virgin Ubuntu 26.04 `sbmc inject` ===")
+        print("\n=== TEST 1: Virgin Linux Guest `sbmc inject` ===")
         t0 = time.monotonic()
         _, start_info, _ = run_json([
             sys.executable, str(LAUNCHER), "start",
             "--base-image", str(base_image),
+            "--hostname", hostname,
+            "--user", user,
+            "--password", password,
             "--virgin", "--ctrl-mode", "unix",
             "--run-dir", str(run_dir),
             "--wait-ready", "--replace",
         ], timeout=90.0)
         assert start_info.get("ok") is True and start_info.get("virgin") is True
         boot_s = round(time.monotonic() - t0, 2)
-        print(f"  [1.1] Virgin Ubuntu 26.04 booted in {boot_s}s (guest_ready=true)")
+        print(f"  [1.1] Virgin Linux guest booted in {boot_s}s (hostname={hostname}, guest_ready=true)")
 
         ctrl_ep = f"unix:{run_dir / 'ctrl.sock'}"
         console_ep = f"unix:{run_dir / 'console.sock'}"
@@ -290,8 +297,8 @@ def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str
         _, inject_info, _ = run_json([
             str(sbmc), "--json", "inject",
             "--console", console_ep,
-            "--user", "ubuntu",
-            "--password", "ubuntu",
+            "--user", user,
+            "--password", password,
             "--mode", "bin",
             "--payload", str(DEFAULT_PAYLOAD_BIN),
             "--remote-bin", "/tmp/sbmc-responder",
@@ -318,7 +325,7 @@ def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str
             str(sbmc), "--json", "send", "--ctrl", ctrl_ep, "--timeout-ms", "15000", "sh uname -a",
         ], timeout=20.0)
         resp_txt = str(uname_info.get("response", ""))
-        assert uname_info.get("ok") is True and "Linux sbmc-ubuntu" in resp_txt, f"sh uname failed: {uname_info}"
+        assert uname_info.get("ok") is True and "Linux " in resp_txt and hostname in resp_txt, f"sh uname failed: {uname_info}"
         print(f"  [1.4] Live `sh uname -a` over injected responder: {resp_txt.strip().splitlines()[-1]}")
 
         payload_path = work_dir / "virgin_4k.bin"
@@ -342,10 +349,10 @@ def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str
         assert readback_path.read_bytes() == payload_path.read_bytes()
         print(f"  [1.5] 4 KiB binary put --verify + get matched byte-for-byte (sha256={expected_sha[:16]}...)")
 
-        # Check whether gcc/cc exists on stock Ubuntu cloudimg and test `--mode src` accordingly
+        # Check whether cc/clang/gcc exists on guest image and test `--mode src` accordingly
         _, cc_check, _ = run_json([
             str(sbmc), "--json", "send", "--ctrl", ctrl_ep, "--timeout-ms", "10000",
-            "sh command -v cc || command -v gcc || echo NO_CC",
+            "sh command -v cc || command -v clang || command -v gcc || echo NO_CC",
         ], timeout=15.0)
         has_cc = "NO_CC" not in str(cc_check.get("response", ""))
         rc_src, src_info, _ = run_json([
@@ -379,7 +386,14 @@ def test_virgin_inject(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str
     return results
 
 
-def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> dict[str, object]:
+def test_extreme_disconnects(
+    sbmc: Path,
+    base_image: Path,
+    hostname: str,
+    user: str,
+    password: str,
+    work_dir: Path,
+) -> dict[str, object]:
     run_dir = work_dir / "disconnect-vm"
     host_link = work_dir / "usb-by-id-host"
     qemu_link = work_dir / "usb-by-id-qemu"
@@ -392,6 +406,9 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
         _, start_info, _ = run_json([
             sys.executable, str(LAUNCHER), "start",
             "--base-image", str(base_image),
+            "--hostname", hostname,
+            "--user", user,
+            "--password", password,
             "--ctrl-mode", "serial",
             "--ctrl-device", str(qemu_link),
             "--serial-proxy",
@@ -400,11 +417,10 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
             "--wait-ready", "--replace",
         ], timeout=90.0)
         assert start_info.get("ok") is True and start_info.get("serial_proxy") is True
-        print(f"  [2.0] Ubuntu 26.04 VM + serial_proxy.py ready (host={cable.host_pts}, qemu={cable.qemu_pts})")
+        print(f"  [2.0] Linux guest VM + serial_proxy.py ready (host={cable.host_pts}, qemu={cable.qemu_pts})")
 
         ctrl_ep = f"serial:{host_link}@115200"
 
-        # Baseline health check through virtual null-modem + serial_proxy
         _, h0, _ = run_json([
             str(sbmc), "--json", "health",
             "--ctrl", ctrl_ep,
@@ -473,7 +489,6 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
                 "fault": fault_info,
             }
 
-        # Subtest 2a: Host-side USB unplug + 800ms blackout + re-enumeration to a new /dev/pts/M
         def trigger_host_unplug() -> dict[str, object]:
             old_pts = cable.unplug_side("host")
             time.sleep(0.8)
@@ -487,7 +502,6 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
             f"PASS (retries={res_2a['put_retries']}, reconnects={res_2a['put_reconnects']}, elapsed={res_2a['put_elapsed_ms']}ms)"
         )
 
-        # Subtest 2b: QEMU-side USB unplug + 800ms blackout + re-enumeration (tests serial_proxy.py!)
         def trigger_qemu_unplug() -> dict[str, object]:
             old_pts = cable.unplug_side("qemu")
             time.sleep(0.8)
@@ -501,7 +515,6 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
             f"PASS (retries={res_2b['put_retries']}, elapsed={res_2b['put_elapsed_ms']}ms)"
         )
 
-        # Subtest 2c: QEMU QMP chardev-change blackout (ctrl -> null for 800ms -> restore ctrl.sock)
         def trigger_qmp_blackout() -> dict[str, object]:
             _, blk, _ = run_json([
                 sys.executable, str(LAUNCHER), "chardev-blackout",
@@ -536,13 +549,16 @@ def test_extreme_disconnects(sbmc: Path, base_image: Path, work_dir: Path) -> di
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Offline extreme HIL test suite for Serial-BMC + Ubuntu 26.04 QEMU")
+    parser = argparse.ArgumentParser(description="Offline extreme HIL test suite for Serial-BMC + Linux cloud-image QEMU")
     parser.add_argument("--sbmc", default=str(DEFAULT_SBMC), help="Path to sbmc CLI binary")
     parser.add_argument(
         "--base-image",
         default=None,
-        help=f"Read-only Ubuntu cloud qcow2 base image (required unless {ENV_BASE_IMAGE} is set)",
+        help=f"Read-only cloud-init Linux qcow2/raw base image (required unless {ENV_BASE_IMAGE} is set)",
     )
+    parser.add_argument("--hostname", default="sbmc-guest", help="Guest hostname (default: sbmc-guest)")
+    parser.add_argument("--user", default="sbmc", help="Guest login username (default: sbmc)")
+    parser.add_argument("--password", default="sbmc", help="Guest login password (default: sbmc)")
     parser.add_argument("--work-dir", default="/tmp/sbmc-extreme-hil-test", help="Temporary test working directory")
     parser.add_argument("--json", action="store_true", help="Print final combined summary as JSON")
     args = parser.parse_args()
@@ -559,8 +575,8 @@ def main() -> int:
 
     t0 = time.monotonic()
     try:
-        r1 = test_virgin_inject(sbmc, base_image, work_dir)
-        r2 = test_extreme_disconnects(sbmc, base_image, work_dir)
+        r1 = test_virgin_inject(sbmc, base_image, args.hostname, args.user, args.password, work_dir)
+        r2 = test_extreme_disconnects(sbmc, base_image, args.hostname, args.user, args.password, work_dir)
         summary = {
             "ok": True,
             "elapsed_s": round(time.monotonic() - t0, 2),

@@ -32,7 +32,7 @@ transfer and Out-of-Band (OOB) QEMU QMP inspection and hard-reset recovery.
   - `qemu/launch_qemu.py` — Start/status/stop helper exposing `SBMC_CONSOLE`, `SBMC_CTRL`, and `SBMC_QMP`.
   - `qemu/run_demo.py` — Single-command 4-stage live verification suite.
   - `qemu/run_bisect.py` — Unattended QEMU dual-COM auto-bisect harness across synthetic firmware revisions under `printk` storms with QMP OOB recovery.
-  - `qemu/ubuntu_hil/` — Ubuntu 26.04 Server QEMU Hardware-in-the-Loop (HIL) harness (`launch_ubuntu_hil.py`, `--virgin` bootstrap mode, reconnectable `serial_proxy.py`, and `test_extreme_hil.py` disconnect/re-enumeration suite). See [qemu/ubuntu_hil/README.md](qemu/ubuntu_hil/README.md).
+  - `qemu/linux_hil/` — Distro-agnostic Linux cloud-image QEMU Hardware-in-the-Loop (HIL) harness (`launch_linux_hil.py`, `--virgin` bootstrap mode, reconnectable `serial_proxy.py`, and `test_extreme_hil.py` disconnect/re-enumeration suite; works with any cloud-init Linux image). See [qemu/linux_hil/README.md](qemu/linux_hil/README.md).
 - `skill/` — Installable Antigravity Agent Skill ([skill/SKILL.md](skill/SKILL.md) + opt-in [skill/install.sh](skill/install.sh)).
 
 ## Quick Start
@@ -51,8 +51,8 @@ make check
 make check-llvm
 make build-release TOOLCHAIN=llvm
 
-# Offline Ubuntu 26.04 QEMU HIL extreme test suite (virgin inject + mid-transfer disconnect/re-enum)
-SBMC_UBUNTU_IMG=/path/to/ubuntu-26.04-server-cloudimg-amd64.img make test-hil-offline
+# Offline Linux cloud-image QEMU HIL extreme test suite (virgin inject + mid-transfer disconnect/re-enum)
+SBMC_GUEST_IMG=/path/to/linux-cloudimg.qcow2 make test-hil-offline
 ```
 
 ### 2. Unattended QEMU Dual-COM Auto-Bisect Demo
@@ -110,7 +110,7 @@ eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 
 # Bootstrap responder onto a virgin Linux target over raw serial console (no network/pre-install)
 ./target/release/sbmc --text inject --console unix:/tmp/sbmc-hil/console.sock \
-  --user ubuntu --password ubuntu --mode bin --target-serial /dev/ttyS1 --baud 115200 --enable-exec
+  --user sbmc --password sbmc --mode bin --target-serial /dev/ttyS1 --baud 115200 --enable-exec
 # Source-compile bootstrap (`--cc` optional; auto-detects cc/clang/gcc on target):
 ./target/release/sbmc --text inject --console unix:/tmp/sbmc-hil/console.sock \
   --mode src --cc clang --target-serial /dev/ttyS1 --baud 115200 --enable-exec
