@@ -21,6 +21,17 @@ transfer and Out-of-Band (OOB) QEMU QMP inspection and hard-reset recovery.
 +-----------------------+   status/registers/reset  +-----------------------------------+
 ```
 
+## Real-Hardware Verification
+
+Verified end-to-end on physical hardware at `115200 8N1` using dual-USB-C ESP32 bridges ([`esp32-usb-serial-bridge`](https://github.com/starfield17/esp32-usb-serial-bridge)):
+
+| Test Rig | Link Path | Verified Operations & Measured Results |
+|---|---|---|
+| **Air-Gapped ARM64 SBC** *(Amlogic S905D Cortex-A53, `aarch64`, `eth0`/`wlan0` DOWN)* | `x86_64` Host ↔ Native USB ↔ bare **ESP32-C3-MINI-1** ↔ CH340 (`/dev/ttyUSB0`) ↔ ARM64 Linux | **Zero-prerequisite `sbmc inject --mode src --in-place`**: streamed 76.5 KB C99 source (22.4 KB wire), SHA-256 verified, compiled natively on Cortex-A53, and hot-upgraded `/dev/ttyUSB0` to `SBMC/1` in **9.08 s**. Live `info` **12 ms** RTT; `sh` + `stage-last`/`get` **74 ms / 57 ms**; 8 KiB full-binary (`0x00..0xFF`) `put --window 4 --verify` → `save-put` → `stage-get` → `get` at **10.08 KB/s** (87.5% wire ceiling, 0 retries, exact SHA-256). |
+| **QEMU Linux HIL + ESP32-S3 Bridge** | `sbmc` ↔ Native USB ↔ **ESP32-S3** ↔ CH343 ↔ `serial_proxy.py` ↔ QEMU COM2 | Virgin `sbmc inject --mode bin` in **4.36 s** (31.8 KB → 19.5 KB wire); 72 KiB multi-slice `stage-get` + `get` at **10.36 KB/s** (89.9% wire ceiling); 16 KiB `put --verify` survived an **800 ms mid-transfer QMP `chardev-blackout`** with automatic recovery, **0 bad frames**, and **10.25 KB/s** readback. |
+| **QEMU Linux HIL + Bare ESP32-C3 Bridge** | `sbmc` ↔ Native USB ↔ bare **ESP32-C3-MINI-1** ↔ CH340 ↔ `serial_proxy.py` ↔ QEMU COM2 | 135 framed transactions, **0 retries / 0 CRC errors**; `health` **10 ms** RTT, `sh uname -a` **22 ms**, 8 KiB `put --verify` + `get` at **10.08 KB/s** (exact SHA-256). |
+| **Freestanding C99 Core Footprint** | `target-c99` (`-Os -ffreestanding -fno-builtin`, 0 data/bss) | GCC x86 `-m32`: **9098 B** · Clang x86 `-m32`: **8333 B** · Clang `aarch64-linux-gnu`: **8569 B** · Clang `riscv64-linux-gnu`: **8015 B** (all `< 15 KB`). |
+
 ## Repository Layout
 
 - [SPEC.md](SPEC.md) — `SBMC/1` wire framing, multiplexed channels, selective-repeat transfer + SHA-256, CLI `--json`/`--text`, MCP tools, and freestanding C99 API spec.
