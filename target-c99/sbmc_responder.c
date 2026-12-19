@@ -85,6 +85,27 @@ static size_t r_append_u32(uint8_t *buf, size_t pos, size_t cap, uint32_t v) {
     return pos;
 }
 
+static bool r_bytes_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static size_t r_append_hex_bytes(uint8_t *buf, size_t pos, size_t cap, const uint8_t *src, size_t len) {
+    static const char k_hex[16] = {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+    for (size_t i = 0u; i < len && (pos + 2u) <= cap; i++) {
+        buf[pos++] = (uint8_t)k_hex[(src[i] >> 4) & 0x0Fu];
+        buf[pos++] = (uint8_t)k_hex[src[i] & 0x0Fu];
+    }
+    return pos;
+}
+
 static size_t r_append_hex32(uint8_t *buf, size_t pos, size_t cap, uint32_t v) {
     static const char k_hex[16] = {
         '0', '1', '2', '3', '4', '5', '6', '7',
@@ -220,6 +241,8 @@ static void r_handle_cmd(sbmc_responder_t *r) {
             pos = r_append_u32(out, pos, SBMC_MAX_PAYLOAD, r->xfer_stored_len);
             pos = r_append_str(out, pos, SBMC_MAX_PAYLOAD, " crc=");
             pos = r_append_hex32(out, pos, SBMC_MAX_PAYLOAD, r->xfer_stored_crc);
+            pos = r_append_str(out, pos, SBMC_MAX_PAYLOAD, " sha256=");
+            pos = r_append_hex_bytes(out, pos, SBMC_MAX_PAYLOAD, r->xfer_stored_sha256, SBMC_SHA256_LEN);
         }
     } else if (r_starts_with(cmd, cmd_len, "noise ")) {
         uint32_t burst = 0u;
@@ -292,13 +315,35 @@ static void r_handle_xfer_begin(sbmc_responder_t *r) {
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_BAD_ARGS, "bad-name");
         return;
     }
+    size_t tail_len = (size_t)req->len - (size_t)(9u + name_len);
+    if (tail_len != 0u && tail_len != SBMC_SHA256_LEN) {
+        r_send_nack(r, req->channel, req->seq, SBMC_ERR_BAD_ARGS, "bad-sha256-len");
+        return;
+    }
     if (!r->xfer_buf || total_len > r->xfer_cap) {
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_TOO_LARGE, "too-large");
         return;
     }
 
+    bool has_sha = (tail_len == SBMC_SHA256_LEN);
+    /* Idempotent duplicate XFER_BEGIN retransmission: do not wipe in-progress buffer */
+    if (r->xfer_active && req->seq != 0u && req->seq == r->xfer_begin_seq
+        && r->xfer_expected_len == total_len && r->xfer_expected_crc == total_crc
+        && r->xfer_has_expected_sha256 == has_sha
+        && (!has_sha || r_bytes_eq(r->xfer_expected_sha256, &req->payload[9u + name_len], SBMC_SHA256_LEN))) {
+        r_send_ack(r, req->channel, req->seq, NULL, 0u);
+        return;
+    }
+
     r->xfer_expected_len = total_len;
     r->xfer_expected_crc = total_crc;
+    r->xfer_has_expected_sha256 = has_sha;
+    if (has_sha) {
+        r_copy(r->xfer_expected_sha256, &req->payload[9u + name_len], SBMC_SHA256_LEN);
+    } else {
+        r_zero(r->xfer_expected_sha256, SBMC_SHA256_LEN);
+    }
+    r->xfer_begin_seq = req->seq;
     r->xfer_written_max = 0u;
     r->xfer_active = true;
     r->xfer_complete = false;
@@ -337,7 +382,9 @@ static void r_handle_xfer_data(sbmc_responder_t *r) {
         }
     }
 
-    r_send_ack(r, req->channel, req->seq, NULL, 0u);
+    uint8_t ack_off[4];
+    sbmc_write_le32(ack_off, offset);
+    r_send_ack(r, req->channel, req->seq, ack_off, 4u);
 }
 
 static void r_handle_xfer_end(sbmc_responder_t *r) {
@@ -346,27 +393,73 @@ static void r_handle_xfer_end(sbmc_responder_t *r) {
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_NO_XFER, "no-xfer");
         return;
     }
+    if (req->len != 0u && req->len != 4u && req->len != (4u + SBMC_SHA256_LEN)) {
+        r_send_nack(r, req->channel, req->seq, SBMC_ERR_BAD_ARGS, "bad-end-len");
+        return;
+    }
 
     if (r->xfer_written_max != r->xfer_expected_len) {
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_OUT_OF_RANGE, "incomplete");
         return;
     }
 
-    uint32_t computed = sbmc_crc32(r->xfer_buf, r->xfer_expected_len);
-    if (computed != r->xfer_expected_crc) {
+    uint32_t computed_crc = sbmc_crc32(r->xfer_buf, r->xfer_expected_len);
+    if (computed_crc != r->xfer_expected_crc) {
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_CRC_MISMATCH, "crc");
+        return;
+    }
+    if (req->len >= 4u) {
+        uint32_t end_crc = sbmc_read_le32(&req->payload[0]);
+        if (end_crc != computed_crc) {
+            r_send_nack(r, req->channel, req->seq, SBMC_ERR_CRC_MISMATCH, "end-crc");
+            return;
+        }
+    }
+
+    uint8_t computed_sha[SBMC_SHA256_LEN];
+    sbmc_sha256(r->xfer_buf, r->xfer_expected_len, computed_sha);
+    if (r->xfer_has_expected_sha256 && !r_bytes_eq(computed_sha, r->xfer_expected_sha256, SBMC_SHA256_LEN)) {
+        r_send_nack(r, req->channel, req->seq, SBMC_ERR_SHA256_MISMATCH, "begin-sha256");
+        return;
+    }
+    if (req->len == (4u + SBMC_SHA256_LEN)
+        && !r_bytes_eq(computed_sha, &req->payload[4], SBMC_SHA256_LEN)) {
+        r_send_nack(r, req->channel, req->seq, SBMC_ERR_SHA256_MISMATCH, "end-sha256");
         return;
     }
 
     r->xfer_active = false;
     r->xfer_complete = true;
     r->xfer_stored_len = r->xfer_expected_len;
-    r->xfer_stored_crc = computed;
+    r->xfer_stored_crc = computed_crc;
+    r_copy(r->xfer_stored_sha256, computed_sha, SBMC_SHA256_LEN);
 
-    uint8_t ack_body[8];
+    uint8_t ack_body[8u + SBMC_SHA256_LEN];
     sbmc_write_le32(&ack_body[0], r->xfer_stored_len);
     sbmc_write_le32(&ack_body[4], r->xfer_stored_crc);
-    r_send_ack(r, req->channel, req->seq, ack_body, 8u);
+    r_copy(&ack_body[8], r->xfer_stored_sha256, SBMC_SHA256_LEN);
+    r_send_ack(r, req->channel, req->seq, ack_body, (uint16_t)sizeof(ack_body));
+}
+
+static void r_handle_xfer_stat(sbmc_responder_t *r) {
+    const sbmc_frame_t *req = &r->rx_frame;
+    if (!r->xfer_complete || !r->xfer_buf) {
+        r_send_nack(r, req->channel, req->seq, SBMC_ERR_NO_XFER, "empty");
+        return;
+    }
+    size_t name_len = r_strlen(r->xfer_name);
+    if (name_len > SBMC_XFER_NAME_MAX) {
+        name_len = SBMC_XFER_NAME_MAX;
+    }
+    uint8_t body[9u + SBMC_SHA256_LEN + SBMC_XFER_NAME_MAX];
+    sbmc_write_le32(&body[0], r->xfer_stored_len);
+    sbmc_write_le32(&body[4], r->xfer_stored_crc);
+    r_copy(&body[8], r->xfer_stored_sha256, SBMC_SHA256_LEN);
+    body[8u + SBMC_SHA256_LEN] = (uint8_t)name_len;
+    if (name_len > 0u) {
+        r_copy(&body[9u + SBMC_SHA256_LEN], (const uint8_t *)r->xfer_name, name_len);
+    }
+    r_send_ack(r, req->channel, req->seq, body, (uint16_t)(9u + SBMC_SHA256_LEN + name_len));
 }
 
 static void r_handle_xfer_read(sbmc_responder_t *r) {
@@ -436,6 +529,9 @@ static void r_dispatch(sbmc_responder_t *r) {
         break;
     case SBMC_MSG_XFER_READ_REQ:
         r_handle_xfer_read(r);
+        break;
+    case SBMC_MSG_XFER_STAT:
+        r_handle_xfer_stat(r);
         break;
     default:
         r_send_nack(r, req->channel, req->seq, SBMC_ERR_UNKNOWN_CMD, "bad-type");

@@ -33,9 +33,17 @@ def find_or_build_sbmc(explicit: str | None, quiet: bool) -> Path:
             raise RuntimeError(f"Specified sbmc binary not found: {p}")
         return p
 
-    for candidate in (REPO_DIR / "target" / "release" / "sbmc", REPO_DIR / "target" / "debug" / "sbmc"):
-        if candidate.exists() and os.access(candidate, os.X_OK):
-            return candidate
+    candidates = [
+        p
+        for p in (
+            REPO_DIR / "target" / "release" / "sbmc",
+            REPO_DIR / "target" / "debug" / "sbmc",
+        )
+        if p.exists() and os.access(p, os.X_OK)
+    ]
+    if candidates:
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return candidates[0]
 
     log("[setup] Building sbmc CLI via `cargo build`...", quiet)
     subprocess.run(["cargo", "build"], cwd=str(REPO_DIR), check=True)
@@ -184,6 +192,7 @@ def main() -> int:
 
         payload = build_stress_payload(args.payload_bytes)
         expected_crc = zlib.crc32(payload) & 0xFFFFFFFF
+        expected_sha256 = hashlib.sha256(payload).hexdigest()
         src_path = run_dir / "firmware.bin"
         dst_path = run_dir / "firmware.readback.bin"
         src_path.write_bytes(payload)
@@ -195,6 +204,7 @@ def main() -> int:
                 "--put", str(src_path),
                 "--name", "firmware.bin",
                 "--chunk-size", "200",
+                "--window", "4",
                 "--verify",
                 "--timeout-ms", "250",
                 "--retries", "10",
@@ -203,12 +213,14 @@ def main() -> int:
         )
         assert put_out["bytes"] == len(payload), put_out
         assert put_out["verified"] is True, put_out
+        assert put_out.get("sha256") == expected_sha256, put_out
         assert put_out["noise_bytes"] > 0, f"Expected injected noise during transfer: {put_out}"
         assert put_out["bad_frames"] > 0, f"Expected bad_frames recovery during storm: {put_out}"
 
         _, xfer_info = run_sbmc(sbmc, ["send", "--timeout-ms", "250", "--retries", "10", "xfer-info"], env)
         assert "name=firmware.bin" in xfer_info["response"], xfer_info
         assert f"len={len(payload)}" in xfer_info["response"], xfer_info
+        assert f"sha256={expected_sha256}" in xfer_info["response"], xfer_info
 
         _, get_out = run_sbmc(
             sbmc,
@@ -216,14 +228,16 @@ def main() -> int:
                 "transfer",
                 "--get", str(dst_path),
                 "--chunk-size", "200",
+                "--window", "4",
                 "--timeout-ms", "250",
                 "--retries", "10",
             ],
             env,
         )
+        assert get_out.get("sha256") == expected_sha256, get_out
         readback = dst_path.read_bytes()
         assert readback == payload, (
-            f"Readback mismatch! src sha256={hashlib.sha256(payload).hexdigest()} "
+            f"Readback mismatch! src sha256={expected_sha256} "
             f"dst sha256={hashlib.sha256(readback).hexdigest()}"
         )
 
@@ -233,6 +247,8 @@ def main() -> int:
         summary["stages"]["noisy_transfer"] = {
             "payload_bytes": len(payload),
             "crc32": f"0x{expected_crc:08x}",
+            "sha256": expected_sha256,
+            "window": put_out.get("window", 1),
             "put_chunks": put_out["chunks"],
             "put_retries": put_out["retries"],
             "put_noise_bytes": put_out["noise_bytes"],

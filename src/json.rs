@@ -173,7 +173,10 @@ impl<'a> Parser<'a> {
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(c) => Err(format!("unexpected byte '{}' at offset {}", c as char, self.pos)),
+            Some(c) => Err(format!(
+                "unexpected byte '{}' at offset {}",
+                c as char, self.pos
+            )),
             None => Err("unexpected end of JSON input".to_string()),
         }
     }
@@ -213,8 +216,7 @@ impl<'a> Parser<'a> {
                                     self.pos += 2;
                                     let low = self.parse_hex4()?;
                                     let cp = 0x10000
-                                        + (((code as u32 - 0xD800) << 10)
-                                            | (low as u32 - 0xDC00));
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                                     let ch = char::from_u32(cp)
                                         .ok_or("invalid unicode surrogate pair")?;
                                     out.push(ch);
@@ -235,9 +237,9 @@ impl<'a> Parser<'a> {
                     // Decode UTF-8 multi-byte sequence starting at pos - 1
                     let start = self.pos - 1;
                     let remaining = &self.bytes[start..];
-                    let s = std::str::from_utf8(remaining).or_else(|e| {
-                        std::str::from_utf8(&remaining[..e.valid_up_to()])
-                    }).map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let s = std::str::from_utf8(remaining)
+                        .or_else(|e| std::str::from_utf8(&remaining[..e.valid_up_to()]))
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
                     let ch = s.chars().next().ok_or("invalid UTF-8 char")?;
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
@@ -353,7 +355,10 @@ mod tests {
 
     #[test]
     fn string_escaping() {
-        let v = JsonValue::obj(vec![("msg", JsonValue::Str("line1\n\"quoted\"\\\x07".into()))]);
+        let v = JsonValue::obj(vec![(
+            "msg",
+            JsonValue::Str("line1\n\"quoted\"\\\x07".into()),
+        )]);
         let s = v.to_json_string();
         assert_eq!(parse_json(&s).unwrap(), v);
     }

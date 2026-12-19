@@ -4,31 +4,33 @@
 
 Serial-BMC gives AI agents and embedded engineers a deterministic, machine-readable
 control plane over dirty UART links—combining a resyncable `SBMC/1` framing
-protocol (Rust host CLI + `<15KB` freestanding C99 target core) with Out-of-Band
-(OOB) QEMU QMP inspection and hard-reset recovery.
+protocol (zero-dep `#![forbid(unsafe_code)]` Rust CLI + stdio MCP server + `<15KB`
+freestanding zero-libc C99 target core) with selective-repeat CRC32+SHA-256 file
+transfer and Out-of-Band (OOB) QEMU QMP inspection and hard-reset recovery.
 
 ## Architecture
 
 ```text
-+--------------------+     UART0 (unix/pty/tcp)    +-----------------------------------+
-|                    |<=== raw printk / panics ====| Bare-Metal x86 Multiboot1 Guest   |
-|  Host `sbmc` CLI   |                             | (qemu/build/guest.elf, ~8.3KB txt)|
-|  (Rust, JSON out)  |<=== UART1: SBMC/1 frames ==>|  - COM1 (0x3F8): noisy printk log |
-|                    |     COBS + IEEE CRC32 + ARQ |  - COM2 (0x2F8): target-c99 core  |
-|                    |                             |  - PIT ch0: monotonic ms clock    |
-|                    |<=== QMP (OOB control) =====>| QEMU Machine Protocol (-qmp unix) |
-+--------------------+     status/registers/reset  +-----------------------------------+
++-----------------------+   UART0 (unix/pty/tcp)    +-----------------------------------+
+| Host `sbmc` CLI / MCP |<== raw printk / panics ===| Bare-Metal x86 Multiboot1 Guest   |
+| (Rust, 0 deps,        |                           | (qemu/build/guest.elf, ~11KB txt) |
+|  --json / --text /    |<== UART1: SBMC/1 frames =>|  - COM1 (0x3F8): noisy printk log |
+|  JSON-RPC 2.0 stdio)  |    COBS + CRC32 + SHA-256 |  - COM2 (0x2F8): target-c99 core  |
+|                       |    + windowed ARQ (1..8)  |  - PIT ch0: monotonic ms clock    |
+|                       |<== QMP (OOB control) ====>| QEMU Machine Protocol (-qmp unix) |
++-----------------------+   status/registers/reset  +-----------------------------------+
 ```
 
 ## Repository Layout
 
-- [SPEC.md](SPEC.md) — `SBMC/1` wire framing, multiplexed channels, ARQ rules, CLI JSON contract, and C99 API spec.
-- `src/`, `tests/`, `Cargo.toml` — Rust `sbmc` host library & CLI (Unix sockets / TCP / PTY transports, QMP client, unit + noise-injection tests).
-- `target-c99/` — Zero-dependency freestanding C99 protocol core (`sbmc_proto.{h,c}`) and responder (`sbmc_responder.{h,c}`), plus hosted POSIX demo & unit tests (`<15KB` compiled footprint).
-- `qemu/` — Real `qemu-system-x86_64` dual-serial + QMP simulation lab:
-  - `qemu/guest/` — 32-bit x86 Multiboot1 kernel embedding `target-c99/sbmc_proto.c` and `target-c99/sbmc_responder.c` directly.
+- [SPEC.md](SPEC.md) — `SBMC/1` wire framing, multiplexed channels, selective-repeat transfer + SHA-256, CLI `--json`/`--text`, MCP tools, and freestanding C99 API spec.
+- `src/`, `tests/`, `Cargo.toml` — Zero-dependency `#![forbid(unsafe_code)]` Rust host library, `sbmc` CLI, and `sbmc mcp` stdio JSON-RPC 2.0 server.
+- `target-c99/` — Freestanding zero-libc C99 core (`sbmc_proto.{h,c}` with COBS/CRC32/SHA-256 + `sbmc_responder.{h,c}`), hosted POSIX demo, and unit tests (`<15KB` `-m32` core footprint).
+- `qemu/` — Real `qemu-system-x86_64` dual-COM + QMP simulation lab:
+  - `qemu/guest/` — 32-bit x86 Multiboot1 kernel embedding `target-c99` directly, with compile-time synthetic revision & fault hooks (`panic`, `hang`, `corrupt`).
   - `qemu/launch_qemu.py` — Start/status/stop helper exposing `SBMC_CONSOLE`, `SBMC_CTRL`, and `SBMC_QMP`.
-  - `qemu/run_demo.py` — Single-command 4-stage live end-to-end verification suite.
+  - `qemu/run_demo.py` — Single-command 4-stage live verification suite.
+  - `qemu/run_bisect.py` — Unattended QEMU dual-COM auto-bisect harness across synthetic firmware revisions under `printk` storms with QMP OOB recovery.
 - `skill/` — Installable Antigravity Agent Skill ([skill/SKILL.md](skill/SKILL.md) + opt-in [skill/install.sh](skill/install.sh)).
 
 ## Quick Start
@@ -36,7 +38,7 @@ protocol (Rust host CLI + `<15KB` freestanding C99 target core) with Out-of-Band
 ### 1. Build & Test Core (Rust + C99)
 
 ```bash
-# Rust CLI & protocol test suite
+# Rust CLI, MCP server, & noisy-channel transfer tests
 cargo test
 cargo build --release
 
@@ -44,33 +46,62 @@ cargo build --release
 make -C target-c99 test size
 ```
 
-### 2. Run the Live QEMU Dual-Serial + QMP Demo
+### 2. Unattended QEMU Dual-COM Auto-Bisect Demo
+
+```bash
+# Full 3-fault regression suite (panic @ rev-5, HLT=1 hang @ rev-3, SRAM corrupt @ rev-6)
+python3 qemu/run_bisect.py
+
+# Single targeted bisect with machine-readable JSON output
+python3 qemu/run_bisect.py --fault hang --revisions 8 --bad-rev 3 --window 4 --json
+```
+
+For each scenario, `qemu/run_bisect.py` compiles a real series of 32-bit Multiboot1
+bare-metal kernels (`rev-0..rev-N-1`) and runs an unattended binary search (`O(log N)`
+boots instead of linear scan):
+1. Boots each candidate revision in QEMU with dual Unix serial ports (COM1 `printk` spam + COM2 `SBMC/1`) and QMP.
+2. Enables the COM2 `printk` + frame-corruption storm (`storm on`) and transfers a COBS-stress firmware image via `sbmc --json put --window 4 --verify` (CRC32 + SHA-256).
+3. Runs target `selftest` and post-selftest `sbmc --json get` readback:
+   - **Kernel panic (`--fault panic`)**: detects `state: "degraded"` + `panic_detected: true`, recovers via `sbmc --json health --recover` (QMP `system_reset`), and narrows the bisect window.
+   - **CPU hang (`--fault hang`)**: detects dead COM2, captures `HLT=1` and `EIP` via `sbmc --json qmp registers`, recovers via QMP `system_reset`, and narrows the window.
+   - **Silent corruption (`--fault corrupt`)**: catches mismatched `selftest` CRC32 and `sbmc --json get` SHA-256/byte integrity failure without crashing.
+4. Emits a structured JSON report pinpointing `culprit_rev`, fault classification, per-step noise/retry counters, and QMP recovery latencies.
+
+### 3. 4-Stage Live QEMU Dual-Serial + QMP Demo
 
 ```bash
 python3 qemu/run_demo.py
 ```
 
-The single-command demo boots a real `qemu-system-x86_64` VM with dual Unix
-serial sockets (`uart0.sock`, `uart1.sock`) and QMP (`qmp.sock`), then verifies:
-1. **Baseline**: QMP `status`, continuous `printk` capture on UART0, framed `probe` / `info` / `echo` / `uptime` on UART1.
-2. **Noise Storm Transfer**: Injects `printk` bursts + corrupt frames + deterministic frame mangling onto UART1 while uploading a 4KB COBS-stress binary (`sbmc transfer --put --verify`), checking `xfer-info`, and reading back byte-for-byte (`--get`).
-3. **Kernel Panic Auto-Recovery**: Triggers `sbmc send panic`, verifies `Kernel panic` detection on UART0 and `state: "degraded"` via `sbmc health`, then auto-recovers via `sbmc health --recover` (QMP `system_reset`) and confirms reset uptime.
-4. **CPU Hang OOB Recovery**: Triggers `sbmc send hang` (`cli; hlt`), confirms UART1 is dead, dumps halted vCPU registers via `sbmc qmp registers` (`HLT=1`), and recovers via `sbmc qmp reset`.
+Verifies baseline dual-COM + QMP status, 4KB noisy-storm `put --verify` + `get` byte-for-byte transfer, kernel panic `health --recover`, and `cli; hlt` OOB `qmp registers` (`HLT=1`) + `qmp reset`.
 
-### 3. Interactive QEMU Lab
+### 4. CLI, Reliable Transfer, `--json`/`--text`, & `sbmc mcp`
+
+Every CLI subcommand accepts `--json` (default, both global `sbmc --json <cmd>` and
+per-subcommand `sbmc <cmd> --json`) or `--text` for compact human output:
 
 ```bash
+# Start interactive QEMU lab
 eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
 
-./target/release/sbmc health
-./target/release/sbmc console --duration-ms 500
-./target/release/sbmc send info
-./target/release/sbmc qmp registers
+# Structured JSON control & health checks
+./target/release/sbmc --json health
+./target/release/sbmc --json send info
+./target/release/sbmc --json console --duration-ms 500
+./target/release/sbmc --json qmp registers
+
+# Windowed CRC32 + SHA-256 file transfer over noisy UART
+./target/release/sbmc --json put --name firmware.bin --chunk-size 200 --window 4 --verify ./firmware.bin
+./target/release/sbmc --json get --chunk-size 200 --window 4 ./firmware.readback.bin
+
+# Zero-dep stdio JSON-RPC 2.0 MCP server (exposes sbmc_probe, sbmc_send,
+# sbmc_console, sbmc_put, sbmc_get, sbmc_qmp, sbmc_health)
+./target/release/sbmc mcp
 
 python3 qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
 ```
 
-### 4. Opt-in Antigravity Skill Installation
+### 5. Opt-in Antigravity Skill Installation
 
 Nothing is written to `~/.gemini/` automatically. Install when desired:
 

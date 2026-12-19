@@ -33,9 +33,13 @@ typedef struct {
     uint32_t          xfer_cap;
     uint32_t          xfer_expected_len;
     uint32_t          xfer_expected_crc;
+    uint8_t           xfer_expected_sha256[SBMC_SHA256_LEN];
+    bool              xfer_has_expected_sha256;
+    uint16_t          xfer_begin_seq;
     uint32_t          xfer_written_max;
     uint32_t          xfer_stored_len;
     uint32_t          xfer_stored_crc;
+    uint8_t           xfer_stored_sha256[SBMC_SHA256_LEN];
     bool              xfer_active;
     bool              xfer_complete;
     char              xfer_name[SBMC_XFER_NAME_MAX + 1u];

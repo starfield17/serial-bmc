@@ -14,9 +14,11 @@ use serial_bmc::cli;
 use serial_bmc::json::parse_json;
 use serial_bmc::proto::{
     crc32, encode_frame, DecoderEvent, Frame, StreamDecoder, CH_CONSOLE, CH_CTRL, CH_EVENT,
-    FLAG_ACK_REQ, FLAG_FINAL, MSG_ACK, MSG_CMD, MSG_CONSOLE_DATA, MSG_EVENT, MSG_PING, MSG_PONG,
-    MSG_RESP, MSG_XFER_BEGIN, MSG_XFER_DATA, MSG_XFER_END, MSG_XFER_READ_REQ, MSG_XFER_READ_RESP,
+    ERR_SHA256_MISMATCH, ERR_UNKNOWN_CMD, FLAG_ACK_REQ, FLAG_ERR, FLAG_FINAL, MSG_ACK, MSG_CMD,
+    MSG_CONSOLE_DATA, MSG_EVENT, MSG_NACK, MSG_PING, MSG_PONG, MSG_RESP, MSG_XFER_BEGIN,
+    MSG_XFER_DATA, MSG_XFER_END, MSG_XFER_READ_REQ, MSG_XFER_READ_RESP, MSG_XFER_STAT, SHA256_LEN,
 };
+use serial_bmc::sha256::{sha256, sha256_hex};
 use serial_bmc::transport::Transport;
 
 struct XorShift64(u64);
@@ -65,9 +67,8 @@ fn fuzz_random_noise_injection_and_bitflips() {
     for i in 0..500u16 {
         // Inject varied noise before every frame
         match i % 5 {
-            0 => wire_stream.extend_from_slice(
-                b"[   1.234567] printk: serial8250: too much work for irq4\n",
-            ),
+            0 => wire_stream
+                .extend_from_slice(b"[   1.234567] printk: serial8250: too much work for irq4\n"),
             1 => {
                 // Random binary garbage including NULs and fake "SB\x01" magic
                 wire_stream.extend_from_slice(b"SB\x01\x01\x01\x00");
@@ -141,8 +142,14 @@ struct NoisyLoopback {
     rng: XorShift64,
     drop_percent: u64,
     xfer_buf: Vec<u8>,
+    xfer_name: String,
     xfer_expected_len: usize,
     xfer_expected_crc: u32,
+    xfer_expected_sha: Option<[u8; SHA256_LEN]>,
+    xfer_stored_crc: u32,
+    xfer_stored_sha: [u8; SHA256_LEN],
+    support_stat: bool,
+    tamper_readback: bool,
     tx_seq: u16,
 }
 
@@ -154,8 +161,14 @@ impl NoisyLoopback {
             rng: XorShift64(seed),
             drop_percent,
             xfer_buf: Vec::new(),
+            xfer_name: String::new(),
             xfer_expected_len: 0,
             xfer_expected_crc: 0,
+            xfer_expected_sha: None,
+            xfer_stored_crc: 0,
+            xfer_stored_sha: [0u8; SHA256_LEN],
+            support_stat: true,
+            tamper_readback: false,
             tx_seq: 1,
         }
     }
@@ -191,7 +204,14 @@ impl NoisyLoopback {
 
         match req.msg_type {
             MSG_PING => {
-                self.push_frame(Frame::new(req.channel, MSG_PONG, 0, seq, req.seq, req.payload));
+                self.push_frame(Frame::new(
+                    req.channel,
+                    MSG_PONG,
+                    0,
+                    seq,
+                    req.seq,
+                    req.payload,
+                ));
             }
             MSG_CMD => {
                 let mut resp = b"ok:".to_vec();
@@ -199,11 +219,20 @@ impl NoisyLoopback {
                 self.push_frame(Frame::new(req.channel, MSG_RESP, 0, seq, req.seq, resp));
             }
             MSG_XFER_BEGIN => {
-                let total_len =
-                    u32::from_le_bytes(req.payload[0..4].try_into().unwrap()) as usize;
+                let total_len = u32::from_le_bytes(req.payload[0..4].try_into().unwrap()) as usize;
                 let total_crc = u32::from_le_bytes(req.payload[4..8].try_into().unwrap());
+                let name_len = req.payload[8] as usize;
+                self.xfer_name =
+                    String::from_utf8_lossy(&req.payload[9..9 + name_len]).into_owned();
                 self.xfer_expected_len = total_len;
                 self.xfer_expected_crc = total_crc;
+                if req.payload.len() >= 9 + name_len + SHA256_LEN {
+                    let mut arr = [0u8; SHA256_LEN];
+                    arr.copy_from_slice(&req.payload[9 + name_len..9 + name_len + SHA256_LEN]);
+                    self.xfer_expected_sha = Some(arr);
+                } else {
+                    self.xfer_expected_sha = None;
+                }
                 self.xfer_buf = vec![0u8; total_len];
                 self.push_frame(Frame::new(req.channel, MSG_ACK, 0, seq, req.seq, vec![]));
             }
@@ -211,24 +240,77 @@ impl NoisyLoopback {
                 let off = u32::from_le_bytes(req.payload[0..4].try_into().unwrap()) as usize;
                 let chunk = &req.payload[4..];
                 self.xfer_buf[off..off + chunk.len()].copy_from_slice(chunk);
-                self.push_frame(Frame::new(req.channel, MSG_ACK, 0, seq, req.seq, vec![]));
+                self.push_frame(Frame::new(
+                    req.channel,
+                    MSG_ACK,
+                    0,
+                    seq,
+                    req.seq,
+                    (off as u32).to_le_bytes().to_vec(),
+                ));
             }
             MSG_XFER_END => {
                 let c = crc32(&self.xfer_buf);
+                let s = sha256(&self.xfer_buf);
                 assert_eq!(c, self.xfer_expected_crc);
+                if let Some(exp_s) = self.xfer_expected_sha {
+                    if s != exp_s {
+                        self.push_frame(Frame::new(
+                            req.channel,
+                            MSG_NACK,
+                            FLAG_ERR,
+                            seq,
+                            req.seq,
+                            vec![ERR_SHA256_MISMATCH],
+                        ));
+                        return;
+                    }
+                }
+                self.xfer_stored_crc = c;
+                self.xfer_stored_sha = s;
                 let mut body = Vec::new();
                 body.extend_from_slice(&(self.xfer_buf.len() as u32).to_le_bytes());
                 body.extend_from_slice(&c.to_le_bytes());
+                body.extend_from_slice(&s);
+                self.push_frame(Frame::new(req.channel, MSG_ACK, 0, seq, req.seq, body));
+            }
+            MSG_XFER_STAT => {
+                if !self.support_stat {
+                    self.push_frame(Frame::new(
+                        req.channel,
+                        MSG_NACK,
+                        FLAG_ERR,
+                        seq,
+                        req.seq,
+                        vec![ERR_UNKNOWN_CMD],
+                    ));
+                    return;
+                }
+                let mut body = Vec::new();
+                body.extend_from_slice(&(self.xfer_buf.len() as u32).to_le_bytes());
+                body.extend_from_slice(&self.xfer_stored_crc.to_le_bytes());
+                body.extend_from_slice(&self.xfer_stored_sha);
+                let nb = self.xfer_name.as_bytes();
+                body.push(nb.len() as u8);
+                body.extend_from_slice(nb);
                 self.push_frame(Frame::new(req.channel, MSG_ACK, 0, seq, req.seq, body));
             }
             MSG_XFER_READ_REQ => {
                 let off = u32::from_le_bytes(req.payload[0..4].try_into().unwrap()) as usize;
                 let max_len = u16::from_le_bytes(req.payload[4..6].try_into().unwrap()) as usize;
                 let end = (off + max_len).min(self.xfer_buf.len());
-                let flags = if end >= self.xfer_buf.len() { FLAG_FINAL } else { 0 };
+                let flags = if end >= self.xfer_buf.len() {
+                    FLAG_FINAL
+                } else {
+                    0
+                };
                 let mut body = Vec::new();
                 body.extend_from_slice(&(off as u32).to_le_bytes());
-                body.extend_from_slice(&self.xfer_buf[off..end]);
+                let mut slice = self.xfer_buf[off..end].to_vec();
+                if self.tamper_readback && off == 0 && !slice.is_empty() {
+                    slice[0] ^= 0x55;
+                }
+                body.extend_from_slice(&slice);
                 self.push_frame(Frame::new(
                     req.channel,
                     MSG_XFER_READ_RESP,
@@ -293,16 +375,72 @@ fn arq_survives_heavy_packet_loss_and_printk_storms() {
     let c = client.send_cmd("info", timeout, 20, false).unwrap();
     assert_eq!(c.response, "ok:info");
 
-    // 1500-byte binary payload with zeros and 0xFF
+    // 1500-byte binary payload with zeros and 0xFF (stop-and-wait + sha256)
     let payload: Vec<u8> = (0..1500).map(|i| ((i * 73 + 17) & 0xFF) as u8).collect();
+    let expected_sha = sha256_hex(&sha256(&payload));
     let xfer = client
         .transfer_put("firmware.bin", &payload, 190, true, timeout, 25)
         .unwrap();
     assert_eq!(xfer.bytes, 1500);
+    assert_eq!(xfer.sha256, expected_sha);
+    assert_eq!(xfer.window, 1);
     assert!(xfer.verified);
-    assert!(xfer.retries > 0, "expected ARQ retries under 35% corruption");
+    assert!(
+        xfer.retries > 0,
+        "expected ARQ retries under 35% corruption"
+    );
     assert!(xfer.noise_bytes > 500);
     assert!(xfer.bad_frames > 0);
+}
+
+#[test]
+fn sliding_window_transfer_survives_heavy_corruption_and_detects_tamper() {
+    // 1. Sliding window (window=4) PUT + GET under 35% corruption + printk storms
+    let loopback = NoisyLoopback::new(0xCAFE_BABE_9999, 35);
+    let mut client = SbmcClient::new(loopback);
+    let timeout = Duration::from_millis(15);
+
+    let payload: Vec<u8> = (0..3072)
+        .map(|i| ((i * 97 + (i >> 3) + 5) & 0xFF) as u8)
+        .collect();
+    let expected_sha = sha256_hex(&sha256(&payload));
+
+    let put_res = client
+        .transfer_put_windowed("kernel.bin", &payload, 180, 4, true, timeout, 30)
+        .unwrap();
+    assert_eq!(put_res.bytes, payload.len());
+    assert_eq!(put_res.sha256, expected_sha);
+    assert_eq!(put_res.window, 4);
+    assert!(put_res.verified);
+    assert!(put_res.retries > 0);
+    assert!(put_res.bad_frames > 0);
+
+    let (got, get_res) = client.transfer_get_windowed(180, 4, timeout, 30).unwrap();
+    assert_eq!(got, payload);
+    assert_eq!(get_res.name, "kernel.bin");
+    assert_eq!(get_res.sha256, expected_sha);
+    assert_eq!(get_res.window, 4);
+    assert!(get_res.verified);
+
+    // 2. End-to-end SHA-256 / CRC32 tamper detection on GET
+    let mut tamper_lb = client.into_inner();
+    tamper_lb.drop_percent = 0;
+    tamper_lb.tamper_readback = true;
+    let mut client2 = SbmcClient::new(tamper_lb);
+    let err = client2
+        .transfer_get_windowed(180, 4, timeout, 5)
+        .expect_err("expected integrity mismatch when readback is tampered");
+    assert!(err.contains("integrity mismatch"), "unexpected err: {err}");
+
+    // 3. Legacy responder fallback (no XFER_STAT support)
+    let mut legacy_lb = client2.into_inner();
+    legacy_lb.tamper_readback = false;
+    legacy_lb.support_stat = false;
+    let mut client3 = SbmcClient::new(legacy_lb);
+    let (legacy_got, legacy_res) = client3.transfer_get_windowed(180, 4, timeout, 5).unwrap();
+    assert_eq!(legacy_got, payload);
+    assert_eq!(legacy_res.sha256, expected_sha);
+    assert!(!legacy_res.verified);
 }
 
 struct SliceTransport(VecDeque<u8>);
@@ -414,67 +552,222 @@ fn rust_cli_vs_c99_responder_end_to_end() {
         (out.exit_code, json)
     };
 
-    // 1. probe (C99 injects initial printk noise burst on every connection!)
-    let (code, j) = run(&["probe", "--ctrl", &sock_arg, "--payload", "hello-c99"]);
+    // 1. probe with --json (both global and subcommand) and --text
+    let (code, j) = run(&[
+        "--json",
+        "probe",
+        "--ctrl",
+        &sock_arg,
+        "--payload",
+        "hello-c99",
+    ]);
     assert_eq!(code, 0, "probe failed: {j}");
     assert_eq!(j.get("ok").and_then(|v| v.as_bool()), Some(true));
     assert_eq!(j.get("payload").and_then(|v| v.as_str()), Some("hello-c99"));
     assert!(j.get("noise_bytes").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
 
+    let (code, j) = run(&[
+        "probe",
+        "--json",
+        "--ctrl",
+        &sock_arg,
+        "--payload",
+        "flag-json",
+    ]);
+    assert_eq!(code, 0, "probe --json failed: {j}");
+    assert_eq!(j.get("payload").and_then(|v| v.as_str()), Some("flag-json"));
+
+    let text_out = cli::run(&[
+        "probe".into(),
+        "--text".into(),
+        "--ctrl".into(),
+        sock_arg.clone(),
+        "--payload".into(),
+        "human".into(),
+    ]);
+    assert_eq!(text_out.exit_code, 0);
+    assert!(text_out.stdout.contains("probe ok") && text_out.stdout.contains("payload=human"));
+
     // 2. send info & echo
-    let (code, j) = run(&["send", "--ctrl", &sock_arg, "info"]);
+    let (code, j) = run(&["send", "--json", "--ctrl", &sock_arg, "info"]);
     assert_eq!(code, 0, "send info failed: {j}");
     let info_resp = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
     assert!(info_resp.contains("sbmc-posix-demo v1"), "resp={info_resp}");
 
     let (code, j) = run(&["send", "--ctrl", &sock_arg, "echo", "2026", "kermit"]);
     assert_eq!(code, 0);
-    assert_eq!(j.get("response").and_then(|v| v.as_str()), Some("2026 kermit"));
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("2026 kermit")
+    );
 
     // 3. send noise 256 then probe again
     let (code, j) = run(&["send", "--ctrl", &sock_arg, "noise", "256"]);
     assert_eq!(code, 0);
-    assert_eq!(j.get("response").and_then(|v| v.as_str()), Some("ok:noise=256"));
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("ok:noise=256")
+    );
 
-    // 4. transfer --put --verify and --get
+    // 4. `sbmc put` (sliding window=4 + CRC32 + SHA-256 + --verify) and `sbmc get`
     let put_file = tmp.join("upload.bin");
     let get_file = tmp.join("download.bin");
-    let data: Vec<u8> = (0..1024).map(|i| ((i * 29 + (i % 13)) & 0xFF) as u8).collect();
+    let get_file_2 = tmp.join("download_transfer.bin");
+    let data: Vec<u8> = (0..1024)
+        .map(|i| ((i * 29 + (i % 13)) & 0xFF) as u8)
+        .collect();
+    let expected_sha = sha256_hex(&sha256(&data));
     fs::write(&put_file, &data).unwrap();
 
     let (code, j) = run(&[
-        "transfer",
+        "put",
+        "--json",
         "--ctrl",
         &sock_arg,
-        "--put",
-        put_file.to_str().unwrap(),
         "--chunk-size",
         "180",
+        "--window",
+        "4",
         "--verify",
+        put_file.to_str().unwrap(),
     ]);
-    assert_eq!(code, 0, "transfer put failed: {j}");
+    assert_eq!(code, 0, "put failed: {j}");
+    assert_eq!(j.get("command").and_then(|v| v.as_str()), Some("put"));
     assert_eq!(j.get("bytes").and_then(|v| v.as_i64()), Some(1024));
+    assert_eq!(j.get("window").and_then(|v| v.as_i64()), Some(4));
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(expected_sha.as_str())
+    );
     assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
 
+    let (code, j) = run(&[
+        "get",
+        "--json",
+        "--ctrl",
+        &sock_arg,
+        "--window",
+        "4",
+        get_file.to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0, "get failed: {j}");
+    assert_eq!(j.get("command").and_then(|v| v.as_str()), Some("get"));
+    assert_eq!(
+        j.get("remote_name").and_then(|v| v.as_str()),
+        Some("upload.bin")
+    );
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(expected_sha.as_str())
+    );
+    assert_eq!(j.get("verified").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(fs::read(&get_file).unwrap(), data);
+
+    // Also confirm backward-compatible `sbmc transfer --get`
     let (code, j) = run(&[
         "transfer",
         "--ctrl",
         &sock_arg,
         "--get",
-        get_file.to_str().unwrap(),
+        get_file_2.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "transfer get failed: {j}");
-    assert_eq!(fs::read(&get_file).unwrap(), data);
+    assert_eq!(
+        j.get("sha256").and_then(|v| v.as_str()),
+        Some(expected_sha.as_str())
+    );
+    assert_eq!(fs::read(&get_file_2).unwrap(), data);
 
     let (code, j) = run(&["send", "--ctrl", &sock_arg, "xfer-info"]);
     assert_eq!(code, 0);
     let xinfo = j.get("response").and_then(|v| v.as_str()).unwrap_or("");
-    assert!(xinfo.contains("name=upload.bin") && xinfo.contains("len=1024"), "xinfo={xinfo}");
+    assert!(
+        xinfo.contains("name=upload.bin")
+            && xinfo.contains("len=1024")
+            && xinfo.contains(&format!("sha256={expected_sha}")),
+        "xinfo={xinfo}"
+    );
 
-    // 5. trigger hang and verify subsequent probe times out cleanly
+    // 5. MCP stdio server end-to-end against live C99 responder!
+    let mcp_get_file = tmp.join("mcp_download.bin");
+    let mcp_input = format!(
+        concat!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"sbmc_probe\",\"arguments\":{{\"payload\":\"mcp-ping\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"sbmc_send\",\"arguments\":{{\"cmd\":\"echo hello mcp\"}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"sbmc_put\",\"arguments\":{{\"path\":\"{}\",\"name\":\"mcp.bin\",\"window\":4,\"verify\":true}}}}}}\n",
+            "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{\"name\":\"sbmc_get\",\"arguments\":{{\"path\":\"{}\",\"window\":4}}}}}}\n",
+        ),
+        put_file.display(),
+        mcp_get_file.display()
+    );
+    let mut mcp_out = Vec::new();
+    let mcp_rc = cli::run_mcp(
+        &["--ctrl".into(), sock_arg.clone()],
+        io::Cursor::new(mcp_input.as_bytes()),
+        &mut mcp_out,
+    );
+    assert_eq!(mcp_rc, 0);
+    let mcp_text = String::from_utf8(mcp_out).unwrap();
+    let mcp_lines: Vec<&str> = mcp_text.lines().collect();
+    assert_eq!(mcp_lines.len(), 5, "unexpected MCP replies: {mcp_text}");
+
+    let probe_reply = parse_json(mcp_lines[1]).unwrap();
+    assert_eq!(
+        probe_reply
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        probe_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("payload"))
+            .and_then(|v| v.as_str()),
+        Some("mcp-ping")
+    );
+
+    let send_reply = parse_json(mcp_lines[2]).unwrap();
+    assert_eq!(
+        send_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("response"))
+            .and_then(|v| v.as_str()),
+        Some("hello mcp")
+    );
+
+    let put_reply = parse_json(mcp_lines[3]).unwrap();
+    assert_eq!(
+        put_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("sha256"))
+            .and_then(|v| v.as_str()),
+        Some(expected_sha.as_str())
+    );
+
+    let get_reply = parse_json(mcp_lines[4]).unwrap();
+    assert_eq!(
+        get_reply
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("remote_name"))
+            .and_then(|v| v.as_str()),
+        Some("mcp.bin")
+    );
+    assert_eq!(fs::read(&mcp_get_file).unwrap(), data);
+
+    // 6. trigger hang and verify subsequent probe times out cleanly
     let (code, j) = run(&["send", "--ctrl", &sock_arg, "hang"]);
     assert_eq!(code, 0);
-    assert_eq!(j.get("response").and_then(|v| v.as_str()), Some("ok:hanging"));
+    assert_eq!(
+        j.get("response").and_then(|v| v.as_str()),
+        Some("ok:hanging")
+    );
 
     let (code, j) = run(&[
         "probe",
@@ -610,7 +903,10 @@ fn qmp_and_health_oob_recovery_end_to_end() {
     // 1. QMP status & registers
     let (code, j) = run(&["qmp", "--qmp", &qmp_arg, "status"]);
     assert_eq!(code, 0, "qmp status failed: {j}");
-    assert_eq!(j.get("qmp_version").and_then(|v| v.as_str()), Some("11.1.3"));
+    assert_eq!(
+        j.get("qmp_version").and_then(|v| v.as_str()),
+        Some("11.1.3")
+    );
     assert_eq!(
         j.get("result")
             .and_then(|r| r.get("running"))
@@ -685,6 +981,74 @@ fn qmp_and_health_oob_recovery_end_to_end() {
             .and_then(|c| c.get("reachable"))
             .and_then(|v| v.as_bool()),
         Some(true)
+    );
+
+    // 4. Real `sbmc mcp` subprocess over stdio pipes against mock QMP + console + ctrl
+    let mut mcp_child = Command::new(env!("CARGO_BIN_EXE_sbmc"))
+        .args([
+            "mcp",
+            "--qmp",
+            &qmp_arg,
+            "--ctrl",
+            &ctrl_arg,
+            "--console",
+            &con_arg,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn `sbmc mcp` binary");
+    {
+        let stdin = mcp_child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sbmc_qmp\",\"arguments\":{\"action\":\"status\"}}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sbmc_health\",\"arguments\":{\"console_ms\":80,\"timeout_ms\":100,\"retries\":1}}}\n",
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    let output = mcp_child.wait_with_output().expect("wait `sbmc mcp`");
+    assert!(
+        output.status.success(),
+        "sbmc mcp exited non-zero: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout_str = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout_str.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 JSON-RPC replies: {stdout_str}");
+
+    let qmp_mcp = parse_json(lines[1]).unwrap();
+    assert_eq!(
+        qmp_mcp
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(
+        qmp_mcp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("result"))
+            .and_then(|r| r.get("running"))
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let health_mcp = parse_json(lines[2]).unwrap();
+    assert_eq!(
+        health_mcp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|s| s.get("state"))
+            .and_then(|v| v.as_str()),
+        Some("healthy")
     );
 
     stop.store(true, Ordering::Relaxed);

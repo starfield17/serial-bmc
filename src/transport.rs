@@ -82,10 +82,9 @@ impl SerialStream {
                 Ok(SerialStream::Unix(stream))
             }
             Endpoint::Tcp(addr) => {
-                let sock_addr = addr
-                    .to_socket_addrs()?
-                    .next()
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unresolved tcp address"))?;
+                let sock_addr = addr.to_socket_addrs()?.next().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "unresolved tcp address")
+                })?;
                 let stream = TcpStream::connect_timeout(&sock_addr, connect_timeout)?;
                 let _ = stream.set_nodelay(true);
                 stream.set_read_timeout(Some(connect_timeout))?;
@@ -97,7 +96,9 @@ impl SerialStream {
                 let _ = Command::new("stty")
                     .arg("-F")
                     .arg(path)
-                    .args(["raw", "-echo", "-echoe", "-echok", "-onlcr", "min", "0", "time", "1"])
+                    .args([
+                        "raw", "-echo", "-echoe", "-echok", "-onlcr", "min", "0", "time", "1",
+                    ])
                     .output();
                 let file = OpenOptions::new().read(true).write(true).open(path)?;
                 Ok(SerialStream::Device {

@@ -17,6 +17,47 @@ static void test_crc32_vector(void) {
     assert(sbmc_crc32_final(s) == 0xCBF43926u);
 }
 
+static void test_sha256_vectors(void) {
+    static const uint8_t expect_empty[32] = {
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+        0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+        0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55
+    };
+    static const uint8_t expect_abc[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad
+    };
+    static const uint8_t expect_56[32] = {
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
+        0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
+        0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1
+    };
+
+    uint8_t digest[SBMC_SHA256_LEN];
+    sbmc_sha256((const uint8_t *)"", 0u, digest);
+    assert(memcmp(digest, expect_empty, 32u) == 0);
+
+    sbmc_sha256((const uint8_t *)"abc", 3u, digest);
+    assert(memcmp(digest, expect_abc, 32u) == 0);
+
+    const char *msg56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    sbmc_sha256((const uint8_t *)msg56, 56u, digest);
+    assert(memcmp(digest, expect_56, 32u) == 0);
+
+    /* Streaming update with odd chunk sizes matches single-shot */
+    sbmc_sha256_ctx_t ctx;
+    sbmc_sha256_init(&ctx);
+    sbmc_sha256_update(&ctx, (const uint8_t *)msg56, 7u);
+    sbmc_sha256_update(&ctx, (const uint8_t *)(msg56 + 7u), 23u);
+    sbmc_sha256_update(&ctx, (const uint8_t *)(msg56 + 30u), 26u);
+    sbmc_sha256_final(&ctx, digest);
+    assert(memcmp(digest, expect_56, 32u) == 0);
+}
+
 static void test_cobs_roundtrip(void) {
     uint8_t in[272];
     uint8_t enc[288];
@@ -215,14 +256,16 @@ static void test_responder_end_to_end(void) {
     assert(extract_one_frame(&sink, &reply));
     assert(reply.ack == 2u && memcmp(reply.payload, "uptime_ms=12345", 15u) == 0);
 
-    /* 3. Chunked file transfer PUT + READ back */
+    /* 3. Chunked file transfer PUT (with SHA-256 + out-of-order window) + STAT + READ back */
     uint8_t blob[512];
     for (size_t i = 0; i < sizeof(blob); i++) {
         blob[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
     }
     uint32_t blob_crc = sbmc_crc32(blob, sizeof(blob));
+    uint8_t blob_sha[SBMC_SHA256_LEN];
+    sbmc_sha256(blob, sizeof(blob), blob_sha);
 
-    /* XFER_BEGIN */
+    /* XFER_BEGIN with trailing SHA-256 */
     req.channel = SBMC_CH_XFER;
     req.msg_type = SBMC_MSG_XFER_BEGIN;
     req.seq = 10u;
@@ -230,15 +273,19 @@ static void test_responder_end_to_end(void) {
     sbmc_write_le32(&req.payload[4], blob_crc);
     req.payload[8] = 8u;
     memcpy(&req.payload[9], "blob.bin", 8u);
-    req.len = 17u;
+    memcpy(&req.payload[17], blob_sha, SBMC_SHA256_LEN);
+    req.len = (uint16_t)(17u + SBMC_SHA256_LEN);
     send_to_responder(&resp, &req);
     assert(extract_one_frame(&sink, &reply));
     assert(reply.msg_type == SBMC_MSG_ACK && reply.ack == 10u);
 
-    /* XFER_DATA in 200-byte chunks (with one duplicate retransmit) */
+    /* XFER_DATA out-of-order (chunk 1, then chunk 0 + retransmit, then chunk 2) */
     uint16_t seq = 11u;
-    for (uint32_t off = 0; off < sizeof(blob); off += 200u) {
-        uint32_t chunk = (sizeof(blob) - off > 200u) ? 200u : ((uint32_t)sizeof(blob) - off);
+    const uint32_t offsets[3] = { 200u, 0u, 400u };
+    const uint32_t lens[3] = { 200u, 200u, 112u };
+    for (size_t idx = 0u; idx < 3u; idx++) {
+        uint32_t off = offsets[idx];
+        uint32_t chunk = lens[idx];
         req.msg_type = SBMC_MSG_XFER_DATA;
         req.seq = seq++;
         sbmc_write_le32(&req.payload[0], off);
@@ -247,23 +294,51 @@ static void test_responder_end_to_end(void) {
         send_to_responder(&resp, &req);
         assert(extract_one_frame(&sink, &reply));
         assert(reply.msg_type == SBMC_MSG_ACK && reply.ack == req.seq);
+        assert(reply.len == 4u && sbmc_read_le32(&reply.payload[0]) == off);
         if (off == 0u) {
-            /* Retransmit first chunk to verify idempotency */
+            /* Retransmit chunk 0 to verify idempotency */
             send_to_responder(&resp, &req);
             assert(extract_one_frame(&sink, &reply));
             assert(reply.msg_type == SBMC_MSG_ACK);
         }
     }
 
-    /* XFER_END */
+    /* XFER_END with wrong SHA-256 must NACK with SBMC_ERR_SHA256_MISMATCH */
     req.msg_type = SBMC_MSG_XFER_END;
+    req.seq = seq++;
+    sbmc_write_le32(&req.payload[0], blob_crc);
+    memcpy(&req.payload[4], blob_sha, SBMC_SHA256_LEN);
+    req.payload[4] ^= 0xFFu;
+    req.len = (uint16_t)(4u + SBMC_SHA256_LEN);
+    send_to_responder(&resp, &req);
+    assert(extract_one_frame(&sink, &reply));
+    assert(reply.msg_type == SBMC_MSG_NACK && reply.len >= 1u);
+    assert(reply.payload[0] == SBMC_ERR_SHA256_MISMATCH);
+
+    /* XFER_END with correct CRC32 + SHA-256 */
+    req.msg_type = SBMC_MSG_XFER_END;
+    req.seq = seq++;
+    sbmc_write_le32(&req.payload[0], blob_crc);
+    memcpy(&req.payload[4], blob_sha, SBMC_SHA256_LEN);
+    req.len = (uint16_t)(4u + SBMC_SHA256_LEN);
+    send_to_responder(&resp, &req);
+    assert(extract_one_frame(&sink, &reply));
+    assert(reply.msg_type == SBMC_MSG_ACK && reply.len == (8u + SBMC_SHA256_LEN));
+    assert(sbmc_read_le32(&reply.payload[0]) == sizeof(blob));
+    assert(sbmc_read_le32(&reply.payload[4]) == blob_crc);
+    assert(memcmp(&reply.payload[8], blob_sha, SBMC_SHA256_LEN) == 0);
+
+    /* XFER_STAT returns stored len, crc32, sha256, and filename */
+    req.msg_type = SBMC_MSG_XFER_STAT;
     req.seq = seq++;
     req.len = 0u;
     send_to_responder(&resp, &req);
     assert(extract_one_frame(&sink, &reply));
-    assert(reply.msg_type == SBMC_MSG_ACK && reply.len == 8u);
+    assert(reply.msg_type == SBMC_MSG_ACK && reply.len == (9u + SBMC_SHA256_LEN + 8u));
     assert(sbmc_read_le32(&reply.payload[0]) == sizeof(blob));
     assert(sbmc_read_le32(&reply.payload[4]) == blob_crc);
+    assert(memcmp(&reply.payload[8], blob_sha, SBMC_SHA256_LEN) == 0);
+    assert(reply.payload[40] == 8u && memcmp(&reply.payload[41], "blob.bin", 8u) == 0);
 
     /* XFER_READ_REQ verify round-trip */
     uint8_t readback[512];
@@ -314,9 +389,10 @@ static void test_responder_end_to_end(void) {
 
 int main(void) {
     test_crc32_vector();
+    test_sha256_vectors();
     test_cobs_roundtrip();
     test_frame_and_noise_resync();
     test_responder_end_to_end();
-    printf("target-c99 unit tests passed (4/4)\n");
+    printf("target-c99 unit tests passed (5/5)\n");
     return 0;
 }

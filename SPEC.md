@@ -3,10 +3,10 @@
 **"2026 Kermit": Noisy-UART Anti-`printk` Framed Multiplexer & Out-of-Band Agent BMC.**
 
 This specification defines:
-1. The `SBMC/1` wire protocol (resyncable COBS + magic + IEEE CRC32 framing, channels, message types, ARQ, and chunked transfer).
+1. The `SBMC/1` wire protocol (resyncable COBS + magic + IEEE CRC32 framing, channels, message types, stop-and-wait & selective-repeat sliding-window ARQ, and CRC32 + SHA-256 verified chunked transfer).
 2. Dual-serial + QEMU QMP transport bindings.
-3. The `sbmc` host CLI and machine-readable JSON output contract.
-4. The freestanding C99 target core API (`target-c99/sbmc_proto.h` and `target-c99/sbmc_responder.h`) suitable for bare-metal x86/32-bit Multiboot guests (`-m32 -ffreestanding -nostdlib`) and hosted POSIX responders.
+3. The `sbmc` host CLI (`--json` / `--text`), machine-readable JSON output contract, and zero-dependency stdio JSON-RPC 2.0 MCP server (`sbmc mcp`).
+4. The freestanding C99 target core API (`target-c99/sbmc_proto.h` and `target-c99/sbmc_responder.h`) suitable for bare-metal x86/32-bit Multiboot guests (`-m32 -ffreestanding -nostdlib`, `< 15KB` footprint) and hosted POSIX responders.
 
 ---
 
@@ -53,6 +53,7 @@ Constants:
 - `SBMC_VERSION = 0x01`
 - `SBMC_HEADER_LEN = 12`
 - `SBMC_CRC_LEN = 4`
+- `SBMC_SHA256_LEN = 32`
 - `SBMC_MIN_DECODED_LEN = 16`
 - `SBMC_MAX_PAYLOAD = 256`
 - `SBMC_MAX_DECODED_LEN = 272`
@@ -114,11 +115,12 @@ Both deployment topologies are supported:
 | `0x04` | `SBMC_MSG_NACK` | `CTRL`/`XFER` | `err_code: u8` + optional ASCII reason; `ack = req.seq`, `FLAG_ERR` set. |
 | `0x10` | `SBMC_MSG_CMD` | `CTRL` | UTF-8 command line (`0..=256` bytes, no trailing NUL). |
 | `0x11` | `SBMC_MSG_RESP` | `CTRL` | UTF-8 response (`0..=256` bytes); `ack = cmd.seq`; `FLAG_ERR` if failed. |
-| `0x20` | `SBMC_MSG_XFER_BEGIN` | `XFER` | `total_len: u32 LE` + `total_crc32: u32 LE` + `name_len: u8` + `name[name_len]`. Target replies `ACK` or `NACK`. |
-| `0x21` | `SBMC_MSG_XFER_DATA` | `XFER` | `offset: u32 LE` + `data[1..=252]`. Target writes at `offset` (idempotent) and replies `ACK`. |
-| `0x22` | `SBMC_MSG_XFER_END` | `XFER` | Empty or `total_crc32: u32 LE`. Target validates length & CRC32 and replies `ACK` (`total_len: u32 LE` + `computed_crc32: u32 LE`) or `NACK`. |
+| `0x20` | `SBMC_MSG_XFER_BEGIN` | `XFER` | `total_len: u32 LE` + `total_crc32: u32 LE` + `name_len: u8` + `name[name_len]` + optional `expected_sha256: [u8; 32]`. Target replies `ACK` or `NACK`. Duplicate `seq` with matching metadata is idempotent without wiping the buffer. |
+| `0x21` | `SBMC_MSG_XFER_DATA` | `XFER` | `offset: u32 LE` + `data[1..=252]`. Target writes at `offset` (idempotent & order-independent) and replies `ACK` with `offset: u32 LE`. |
+| `0x22` | `SBMC_MSG_XFER_END` | `XFER` | Empty, `total_crc32: u32 LE` (4B), or `total_crc32: u32 LE + total_sha256: [u8; 32]` (36B). Target validates length, CRC32, and SHA-256, replying `ACK` (`total_len: u32 LE` + `computed_crc32: u32 LE` + `computed_sha256: [u8; 32]`, 40B) or `NACK`. |
 | `0x23` | `SBMC_MSG_XFER_READ_REQ` | `XFER` | `offset: u32 LE` + `max_len: u16 LE` (clamped `<= 252`). |
 | `0x24` | `SBMC_MSG_XFER_READ_RESP` | `XFER` | `offset: u32 LE` + `data[0..=252]`; `FLAG_FINAL` set when `offset + data.len >= stored_len`. |
+| `0x25` | `SBMC_MSG_XFER_STAT` | `XFER` | Empty request. Target replies `ACK` with `total_len: u32 LE` + `total_crc32: u32 LE` + `total_sha256: [u8; 32]` + `name_len: u8` + `name[name_len]`, or `NACK(SBMC_ERR_NO_XFER)` if empty. |
 | `0x30` | `SBMC_MSG_CONSOLE_DATA` | `CONSOLE` | Raw console bytes when framed in-band. |
 | `0x31` | `SBMC_MSG_EVENT` | `EVENT` | UTF-8 async event string (e.g. `boot:ready`, `panic:manual`). |
 
@@ -130,6 +132,7 @@ Both deployment topologies are supported:
 - `0x05` `SBMC_ERR_CRC_MISMATCH`
 - `0x06` `SBMC_ERR_NO_XFER`
 - `0x07` `SBMC_ERR_BUSY`
+- `0x08` `SBMC_ERR_SHA256_MISMATCH`
 
 ### 3.4 Standard Target Commands (`SBMC_MSG_CMD`)
 
@@ -137,16 +140,18 @@ Responders implementing `sbmc_responder` support these built-in commands (plus o
 - `info`: Returns concise target banner, version, rx/tx/bad frame counts, and max transfer capacity.
 - `uptime`: Returns uptime ticks/ms reported by target clock hook.
 - `echo <text>`: Echoes `<text>` verbatim.
-- `xfer-info`: Returns stored transfer name, byte length, and CRC32 (`none` if empty).
+- `xfer-info`: Returns stored transfer name, byte length, CRC32, and SHA-256 (`name=<name> len=<len> crc=0x<hex8> sha256=<hex64>`, or `none` if empty).
 - `noise <n>`: Triggers the target's optional `on_noise(n)` hook to inject `<n>` bytes of simulated `printk` noise on the UART(s), replying `ok:noise=<n>`.
 - `hang`: Replies `ok:hanging` (flushed first) and invokes the target's `on_hang()` hook (infinite loop / halted CPU until OOB QMP reset).
 - `panic`: Replies `ok:panicking` (flushed first) and invokes the target's `on_panic()` hook (prints panic banner on console and halts until OOB QMP reset).
 
-### 3.5 ARQ Reliability & Idempotency
-- Host uses stop-and-wait ARQ with monotonically increasing `seq` (`1..=65535`).
-- On retry timeout (`--timeout-ms`, default `300` ms per attempt) without a valid reply matching `ack == seq`, host retransmits the identical frame up to `--retries` (default `8`) times.
-- Interleaved `printk` noise, corrupted frames, or unrelated async events do **not** abort waiting for the matching reply.
-- Target responder caches the last `CMD` `(seq, resp)` and uses offset-addressed `XFER_DATA` writes so retransmitted frames are strictly idempotent.
+### 3.5 ARQ Reliability, Sliding Window & Idempotency
+- Host assigns monotonically increasing `seq` (`1..=65535`) to every request frame.
+- Control commands (`probe`, `send`, `XFER_BEGIN`, `XFER_END`, `XFER_STAT`) use stop-and-wait ARQ.
+- File transfers (`put`, `get`, `transfer`) support configurable selective-repeat sliding-window ARQ via `--window <1..=8>` (default `1` = strict stop-and-wait): up to `window` unacknowledged `XFER_DATA` or `XFER_READ_REQ` chunks may remain in flight simultaneously, and only expired slots are selectively retransmitted up to `--retries` times per chunk.
+- Interleaved `printk` noise, corrupted frames, or unrelated async events do **not** abort waiting for matching replies.
+- Target responder caches the last `CMD` `(seq, crc, resp)`, handles duplicate `XFER_BEGIN`/`XFER_END` idempotently, and uses offset-addressed `XFER_DATA`/`XFER_READ_REQ` so retransmitted or out-of-order chunks are strictly idempotent.
+- End-to-end integrity is verified with both IEEE CRC32 and FIPS 180-4 SHA-256 on both upload (`XFER_BEGIN` + `XFER_END` + optional `--verify` readback) and download (`XFER_STAT` digest comparison; legacy targets without `XFER_STAT` fall back gracefully to sequential reads with `"verified": false`).
 
 ---
 
@@ -174,9 +179,9 @@ Environment variable defaults (overridden by explicit CLI flags):
 
 ---
 
-## 5. `sbmc` CLI & JSON Contract
+## 5. `sbmc` CLI, JSON Contract & MCP Server
 
-Every subcommand prints a single valid JSON object to `stdout`.
+Every subcommand supports structured JSON output via `--json` (accepted both globally as `sbmc --json <subcommand>` and per subcommand as `sbmc <subcommand> --json`). Compact single-line JSON is the default `stdout` format for agent/scripting compatibility; pass `--text` (or set `SBMC_FORMAT=text`) for concise human-readable text output.
 - Exit code `0`: `"ok": true`.
 - Exit code `1`: runtime/protocol/transport failure (`"ok": false, "error": "..."`).
 - Exit code `2`: invalid CLI usage (`"ok": false, "error": "..."`).
@@ -185,7 +190,7 @@ Global help: `sbmc --help` and `sbmc <subcommand> --help`.
 
 ### 5.1 `sbmc probe`
 ```text
-sbmc probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>]
+sbmc probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
 ```
 Defaults: `--payload "sbmc-probe"`, `--timeout-ms 300`, `--retries 8`.
 
@@ -205,7 +210,7 @@ Output:
 
 ### 5.2 `sbmc send`
 ```text
-sbmc send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--no-reply] <cmd...>
+sbmc send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--no-reply] [--json | --text] <cmd...>
 ```
 Defaults: `--timeout-ms 400`, `--retries 8`. Multiple trailing args are joined with single spaces.
 
@@ -227,7 +232,7 @@ Output:
 
 ### 5.3 `sbmc console`
 ```text
-sbmc console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] [--until <substr>] [--send <text>] [--strip-frames]
+sbmc console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] [--until <substr>] [--send <text>] [--strip-frames] [--json | --text]
 ```
 Defaults: `--duration-ms 1000`, `--max-bytes 65536`.
 
@@ -243,22 +248,26 @@ Output:
 }
 ```
 
-### 5.4 `sbmc transfer`
+### 5.4 `sbmc put`, `sbmc get`, and `sbmc transfer`
 ```text
-sbmc transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) [--name <remote-name>] [--chunk-size <n>] [--verify] [--timeout-ms <ms>] [--retries <n>]
+sbmc put [--ctrl <addr>] [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--json | --text] <local-path>
+sbmc get [--ctrl <addr>] [--chunk-size <n>] [--window <n>] [--timeout-ms <ms>] [--retries <n>] [--json | --text] <local-path>
+sbmc transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) [--name <remote-name>] [--chunk-size <n>] [--window <n>] [--verify] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
 ```
-Defaults: `--chunk-size 200` (`1..=252`), `--timeout-ms 400`, `--retries 10`.
+Defaults: `--chunk-size 200` (`1..=252`), `--window 1` (`1..=8`), `--timeout-ms 400`, `--retries 10`.
 
-Output:
+Output (`put` / `transfer --put`):
 ```json
 {
   "ok": true,
-  "command": "transfer",
+  "command": "put",
   "direction": "put",
   "name": "payload.bin",
   "bytes": 2048,
   "crc32": "0x1a2b3c4d",
+  "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   "chunks": 11,
+  "window": 4,
   "retries": 2,
   "verified": true,
   "noise_bytes": 1024,
@@ -266,10 +275,11 @@ Output:
   "elapsed_ms": 48
 }
 ```
+On `get` / `transfer --get`, `"command"` is `"get"` (or `"transfer"`), `"name"` is the local output path, `"remote_name"` is the target's stored filename from `XFER_STAT`, and `"verified"` is `true` after end-to-end CRC32 + SHA-256 verification against `XFER_STAT`.
 
 ### 5.5 `sbmc qmp`
 ```text
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] <action> [args...]
+sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] [--json | --text] <action> [args...]
 ```
 Actions:
 - `status`
@@ -293,7 +303,7 @@ Output:
 
 ### 5.6 `sbmc health`
 ```text
-sbmc health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] [--timeout-ms <ms>] [--retries <n>]
+sbmc health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] [--timeout-ms <ms>] [--retries <n>] [--json | --text]
 ```
 Defaults: `--wait-boot-ms 5000`, `--console-ms 300`, `--timeout-ms 300`, `--retries 4`.
 
@@ -321,6 +331,22 @@ Output:
 }
 ```
 
+### 5.7 `sbmc mcp` (Zero-Dependency Stdio JSON-RPC 2.0 MCP Server)
+```text
+sbmc mcp [--ctrl <addr>] [--console <addr>] [--qmp <addr>]
+```
+Runs a zero-dependency, `#![forbid(unsafe_code)]` Model Context Protocol (MCP `2024-11-05`) server over `stdin`/`stdout` (supporting both newline-delimited JSON-RPC 2.0 and `Content-Length` framing).
+- Supported JSON-RPC methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+- Exposed tools (inheriting server `--ctrl`/`--console`/`--qmp` or `$SBMC_*` defaults, overridable per call):
+  - `sbmc_probe` (`ctrl?`, `payload?`, `timeout_ms?`, `retries?`)
+  - `sbmc_send` (`cmd`, `ctrl?`, `timeout_ms?`, `retries?`, `no_reply?`)
+  - `sbmc_console` (`console?`, `duration_ms?`, `max_bytes?`, `until?`, `send?`, `strip_frames?`)
+  - `sbmc_put` (`path`, `ctrl?`, `name?`, `chunk_size?`, `window?`, `verify?`, `timeout_ms?`, `retries?`)
+  - `sbmc_get` (`path`, `ctrl?`, `chunk_size?`, `window?`, `timeout_ms?`, `retries?`)
+  - `sbmc_qmp` (`action`, `args?`, `qmp?`, `timeout_ms?`)
+  - `sbmc_health` (`ctrl?`, `console?`, `qmp?`, `recover?`, `wait_boot_ms?`, `console_ms?`, `timeout_ms?`, `retries?`)
+- Every `tools/call` reply includes `content` (compact JSON text), `structuredContent` (parsed CLI JSON object), and `isError` (`true` on command/protocol failure).
+
 ---
 
 ## 6. Freestanding C99 Target Core (`target-c99/`)
@@ -329,10 +355,10 @@ Split into three clean layers:
 1. `target-c99/sbmc_proto.h` & `target-c99/sbmc_proto.c`:
    - Pure freestanding C99 (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only; no libc calls, no `memcpy`/`memset` symbol imports, no heap, no 64-bit division).
    - Compiles cleanly under both native 64-bit and `-m32 -ffreestanding -nostdlib -Wall -Wextra -Werror`.
-   - Exposes `sbmc_crc32`, `sbmc_cobs_encode`, `sbmc_cobs_decode`, `sbmc_encode_frame`, `sbmc_decoder_init`, `sbmc_decoder_feed`.
+   - Exposes `sbmc_crc32{,_init,_update,_final}`, `sbmc_sha256{,_init,_update,_final}`, `sbmc_cobs_encode`, `sbmc_cobs_decode`, `sbmc_encode_frame`, `sbmc_decoder_init`, `sbmc_decoder_feed`.
 2. `target-c99/sbmc_responder.h` & `target-c99/sbmc_responder.c`:
    - Pure freestanding C99 responder state machine using caller-supplied static transfer storage (`uint8_t *xfer_buf, uint32_t xfer_cap`) and a compact `sbmc_target_ops_t` callback table (`write_bytes`, `uptime_ms`, `on_noise`, `on_hang`, `on_panic`, `on_custom_cmd`).
-   - Handles `PING`, `CMD` (with last-`seq` duplicate reply cache), `XFER_BEGIN`, `XFER_DATA`, `XFER_END`, `XFER_READ_REQ`, and emits `EVENT` frames.
+   - Handles `PING`, `CMD` (with last-`seq` duplicate reply cache), `XFER_BEGIN`, `XFER_DATA`, `XFER_END` (CRC32 + SHA-256 verification), `XFER_READ_REQ`, `XFER_STAT`, and emits `EVENT` frames.
+   - Combined freestanding `-m32` core footprint verified `< 15KB` via `size` (`~9.1KB` text, `0` data/bss, zero undefined libc symbols).
 3. `target-c99/sbmc_posix_demo.c`:
    - Hosted POSIX demo responder binding `sbmc_proto.c` + `sbmc_responder.c` to Unix sockets or stdio, plus `target-c99/test_proto.c` unit tests.
-   - Compiled footprint verified `< 15KB` via `size`.

@@ -21,6 +21,7 @@ extern "C" {
 
 #define SBMC_HEADER_LEN       12u
 #define SBMC_CRC_LEN          4u
+#define SBMC_SHA256_LEN       32u
 #define SBMC_MIN_DECODED_LEN  (SBMC_HEADER_LEN + SBMC_CRC_LEN)
 #define SBMC_MAX_PAYLOAD      256u
 #define SBMC_MAX_DECODED_LEN  (SBMC_HEADER_LEN + SBMC_MAX_PAYLOAD + SBMC_CRC_LEN) /* 272 */
@@ -45,6 +46,7 @@ extern "C" {
 #define SBMC_MSG_XFER_END        0x22u
 #define SBMC_MSG_XFER_READ_REQ   0x23u
 #define SBMC_MSG_XFER_READ_RESP  0x24u
+#define SBMC_MSG_XFER_STAT       0x25u
 #define SBMC_MSG_CONSOLE_DATA    0x30u
 #define SBMC_MSG_EVENT           0x31u
 
@@ -62,6 +64,7 @@ extern "C" {
 #define SBMC_ERR_CRC_MISMATCH  0x05u
 #define SBMC_ERR_NO_XFER       0x06u
 #define SBMC_ERR_BUSY          0x07u
+#define SBMC_ERR_SHA256_MISMATCH 0x08u
 
 typedef struct {
     uint8_t  channel;
@@ -89,11 +92,25 @@ typedef enum {
     SBMC_FEED_BAD_FRAME = 2
 } sbmc_feed_result_t;
 
+typedef struct {
+    uint32_t state[8];
+    uint32_t total_lo;
+    uint32_t total_hi;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} sbmc_sha256_ctx_t;
+
 /* IEEE 802.3 CRC-32 (poly 0xEDB88320, init 0xFFFFFFFF, xorout 0xFFFFFFFF) */
 uint32_t sbmc_crc32_init(void);
 uint32_t sbmc_crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 uint32_t sbmc_crc32_final(uint32_t crc);
 uint32_t sbmc_crc32(const uint8_t *data, size_t len);
+
+/* Freestanding FIPS 180-4 SHA-256 (zero libc, zero 64-bit division) */
+void sbmc_sha256_init(sbmc_sha256_ctx_t *ctx);
+void sbmc_sha256_update(sbmc_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+void sbmc_sha256_final(sbmc_sha256_ctx_t *ctx, uint8_t out[SBMC_SHA256_LEN]);
+void sbmc_sha256(const uint8_t *data, size_t len, uint8_t out[SBMC_SHA256_LEN]);
 
 /* Standard COBS encode/decode (0 on capacity/format error) */
 size_t sbmc_cobs_encode(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap);

@@ -9,6 +9,7 @@ pub const VERSION: u8 = 0x01;
 
 pub const HEADER_LEN: usize = 12;
 pub const CRC_LEN: usize = 4;
+pub const SHA256_LEN: usize = 32;
 pub const MIN_DECODED_LEN: usize = HEADER_LEN + CRC_LEN;
 pub const MAX_PAYLOAD: usize = 256;
 pub const MAX_DECODED_LEN: usize = HEADER_LEN + MAX_PAYLOAD + CRC_LEN; // 272
@@ -31,6 +32,7 @@ pub const MSG_XFER_DATA: u8 = 0x21;
 pub const MSG_XFER_END: u8 = 0x22;
 pub const MSG_XFER_READ_REQ: u8 = 0x23;
 pub const MSG_XFER_READ_RESP: u8 = 0x24;
+pub const MSG_XFER_STAT: u8 = 0x25;
 pub const MSG_CONSOLE_DATA: u8 = 0x30;
 pub const MSG_EVENT: u8 = 0x31;
 
@@ -46,6 +48,7 @@ pub const ERR_OUT_OF_RANGE: u8 = 0x04;
 pub const ERR_CRC_MISMATCH: u8 = 0x05;
 pub const ERR_NO_XFER: u8 = 0x06;
 pub const ERR_BUSY: u8 = 0x07;
+pub const ERR_SHA256_MISMATCH: u8 = 0x08;
 
 /// Decoded `SBMC/1` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +84,22 @@ impl Frame {
 
 /// 16-entry nibble table matching `target-c99/sbmc_proto.c` (IEEE 802.3 poly 0xEDB88320).
 const CRC32_NIBBLE: [u32; 16] = [
-    0x0000_0000, 0x1DB7_1064, 0x3B6E_20C8, 0x26D9_30AC,
-    0x76DC_4190, 0x6B6B_51F4, 0x4DB2_6158, 0x5005_713C,
-    0xEDB8_8320, 0xF00F_9344, 0xD6D6_A3E8, 0xCB61_B38C,
-    0x9B64_C2B0, 0x86D3_D2D4, 0xA00A_E278, 0xBDBD_F21C,
+    0x0000_0000,
+    0x1DB7_1064,
+    0x3B6E_20C8,
+    0x26D9_30AC,
+    0x76DC_4190,
+    0x6B6B_51F4,
+    0x4DB2_6158,
+    0x5005_713C,
+    0xEDB8_8320,
+    0xF00F_9344,
+    0xD6D6_A3E8,
+    0xCB61_B38C,
+    0x9B64_C2B0,
+    0x86D3_D2D4,
+    0xA00A_E278,
+    0xBDBD_F21C,
 ];
 
 /// Compute IEEE 802.3 CRC-32 (`crc32(b"123456789") == 0xCBF43926`).
@@ -348,6 +363,7 @@ pub fn nack_error_name(code: u8) -> &'static str {
         ERR_CRC_MISMATCH => "CRC_MISMATCH",
         ERR_NO_XFER => "NO_XFER",
         ERR_BUSY => "BUSY",
+        ERR_SHA256_MISMATCH => "SHA256_MISMATCH",
         _ => "UNKNOWN_ERR",
     }
 }

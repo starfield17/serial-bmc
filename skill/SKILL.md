@@ -1,149 +1,186 @@
 ---
 name: serial-bmc
 description: >-
-  Operate noisy UART consoles, framed SBMC/1 control and file-transfer links,
-  and QEMU QMP Out-of-Band (OOB) recovery workflows using `sbmc` and the local
-  QEMU dual-serial lab. Use when debugging noisy `printk` serial ports,
-  transferring payloads over unreliable UARTs, diagnosing panicked or hung
-  guests/targets, or performing QMP OOB inspection and reset recovery.
+  Operate noisy UART consoles, CRC32+SHA-256 framed SBMC/1 control and windowed
+  file transfers, zero-dep `sbmc mcp` tools, QEMU QMP Out-of-Band (OOB)
+  recovery, and unattended dual-COM auto-bisect workflows. Use when debugging
+  noisy `printk` serial ports, transferring payloads over unreliable UARTs,
+  diagnosing panicked or halted (`HLT=1`) guests, or bisecting bare-metal
+  firmware/kernel regressions.
 ---
 
 # Serial-BMC (`SBMC/1`) Operations Skill
 
-Manage targets over noisy UART links with strict separation between dirty
-console logs, CRC32-framed control/transfer channels, and Out-of-Band (OOB)
+Operate embedded/QEMU targets over dirty UART links by separating raw console
+logs, CRC32+SHA-256 framed control/transfer channels, and Out-of-Band (OOB)
 QEMU QMP lifecycle control.
 
 ## 1. Channel Model & Environment
 
-Always separate the three channels instead of scraping raw console prompts:
+Never scrape raw console prompts for structured control answers:
 
 | Env Var | CLI Flag | Channel | Role |
 |---|---|---|---|
 | `SBMC_CONSOLE` | `--console` | UART0 / COM1 | Dirty raw `printk` console (observe logs/panics; never assume clean framing) |
-| `SBMC_CTRL` | `--ctrl` | UART1 / COM2 | `SBMC/1` COBS + IEEE CRC32 framed control, telemetry, and chunked transfer |
-| `SBMC_QMP` | `--qmp` | QEMU QMP | Out-of-Band VM status, register inspection (`HLT=1`), and hard `system_reset` |
+| `SBMC_CTRL` | `--ctrl` | UART1 / COM2 | `SBMC/1` COBS + IEEE CRC32 + SHA-256 framed control & windowed file transfer |
+| `SBMC_QMP` | `--qmp` | QEMU QMP | Out-of-Band VM status, vCPU registers (`HLT=1`, `EIP`/`RIP`), and hard `system_reset` |
 
 Endpoint formats: `unix:/path/to/sock`, `tcp:host:port`, `pty:/dev/pts/N`, or
 `serial:/dev/ttyS0`.
 
 > **Single-client socket rule**: QEMU `-serial unix:...,server=on,wait=off`
 > serves one client per Unix socket at a time. Run `sbmc` invocations
-> sequentially against a given socket rather than keeping another reader open.
+> sequentially against a socket rather than holding another reader open.
 
-## 2. Local QEMU Dual-Serial Lab
+## 2. Exact `sbmc` CLI & `--json` / `--text` Contract
+
+All CLI subcommands accept `--json` (default; allowed globally as
+`sbmc --json <cmd>` or per-subcommand as `sbmc <cmd> --json`) and `--text`
+(concise human output; also selectable via `SBMC_FORMAT=text`).
+- Exit `0`: `"ok": true`
+- Exit `1`: runtime/protocol/transport error (`"ok": false, "error": "..."`)
+- Exit `2`: invalid CLI usage
+
+```bash
+# Heartbeat / RTT probe over framed control channel
+sbmc [--json|--text] probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>]
+
+# Send framed control command (trailing args joined by spaces)
+sbmc [--json|--text] send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--no-reply] <cmd...>
+
+# Sample dirty console output (optionally wait for substring or strip in-band frames)
+sbmc [--json|--text] console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] \
+                             [--until <substr>] [--send <text>] [--strip-frames]
+
+# Reliable windowed CRC32 + SHA-256 file transfer over noisy UART
+sbmc [--json|--text] put [--ctrl <addr>] [--name <remote>] [--chunk-size <1..252>] \
+                         [--window <1..8>] [--verify] [--timeout-ms <ms>] [--retries <n>] <local-path>
+sbmc [--json|--text] get [--ctrl <addr>] [--chunk-size <1..252>] \
+                         [--window <1..8>] [--timeout-ms <ms>] [--retries <n>] <local-path>
+
+# Legacy/unified transfer form (supports --window and --json|--text)
+sbmc [--json|--text] transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) \
+                              [--name <remote>] [--chunk-size <1..252>] [--window <1..8>] \
+                              [--verify] [--timeout-ms <ms>] [--retries <n>]
+
+# Out-of-Band QEMU QMP control
+sbmc [--json|--text] qmp [--qmp <addr>] [--timeout-ms <ms>] \
+                         <status | reset | quit | registers | hmc <cmd...> | screendump <ppm> | raw <json>>
+
+# Composite health check and optional OOB QMP auto-recovery
+sbmc [--json|--text] health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] \
+                            [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] \
+                            [--timeout-ms <ms>] [--retries <n>]
+
+# Zero-dep stdio JSON-RPC 2.0 MCP server
+sbmc mcp [--ctrl <addr>] [--console <addr>] [--qmp <addr>]
+```
+
+Transfer JSON fields include `bytes`, `crc32`, `sha256`, `chunks`, `window`,
+`retries`, `verified`, `noise_bytes`, `bad_frames`, `elapsed_ms` (plus
+`remote_name` on `get`).
+
+Built-in target commands (`sbmc send <cmd>`):
+- Core responder: `info`, `uptime`, `echo <text>`, `xfer-info`, `noise <n>`, `hang`, `panic`
+- Bare-metal QEMU guest extras: `rev`, `selftest [<len>]`, `storm on`, `storm off`, `storm status`, `console <text>`
+
+## 3. Zero-Dep MCP Server (`sbmc mcp`)
+
+Start `sbmc mcp` over stdio (supports both newline-delimited JSON-RPC 2.0 and
+`Content-Length` framing; endpoints come from CLI flags, `SBMC_*` env vars, or
+per-call tool arguments; each `tools/call` returns `content`, `structuredContent`,
+and `isError`). Exposed tools:
+
+| Tool | Purpose |
+|---|---|
+| `sbmc_probe` | Framed `PING`/`PONG` liveness & RTT check over noisy UART |
+| `sbmc_send` | Framed `CMD`/`RESP` target command execution |
+| `sbmc_console` | Capture dirty UART0 console logs (`until`, `strip_frames`, `send`) |
+| `sbmc_put` | Windowed CRC32+SHA-256 reliable upload (`--verify` optional) |
+| `sbmc_get` | Windowed CRC32+SHA-256 reliable download & integrity check |
+| `sbmc_qmp` | OOB QMP actions (`status`, `reset`, `quit`, `registers`, `hmc`, `screendump`, `raw`) |
+| `sbmc_health` | Composite QMP + console + ctrl check with optional `recover: true` |
+
+## 4. Local QEMU Dual-COM Lab & Unattended Auto-Bisect
 
 From the `serial-bmc` repository root:
 
 ```bash
-# Build bare-metal Multiboot1 guest (~8.3 KB .text embedding target-c99) and boot QEMU
+# Build bare-metal Multiboot1 guest and launch QEMU lab
 eval "$(python3 qemu/launch_qemu.py start --run-dir /tmp/sbmc-qemu --shell)"
-
-# Check lab status / stop lab
 python3 qemu/launch_qemu.py status --run-dir /tmp/sbmc-qemu
 python3 qemu/launch_qemu.py stop --run-dir /tmp/sbmc-qemu
 
-# Run full 4-stage live verification demo (baseline, noise-storm transfer, panic recovery, hang+QMP)
+# 4-stage live verification demo (baseline, noisy transfer, panic recovery, hang+QMP)
 python3 qemu/run_demo.py
+
+# Unattended dual-COM auto-bisect across synthetic firmware revisions:
+# Full 3-fault suite (panic @ rev-5, HLT=1 hang @ rev-3, SRAM corrupt @ rev-6)
+python3 qemu/run_bisect.py --json
+
+# Targeted bisect for a single fault class
+python3 qemu/run_bisect.py --fault panic   --revisions 8 --bad-rev 5 --window 4 --json
+python3 qemu/run_bisect.py --fault hang    --revisions 8 --bad-rev 3 --window 4 --json
+python3 qemu/run_bisect.py --fault corrupt --revisions 8 --bad-rev 6 --window 4 --json
 ```
 
-## 3. Exact `sbmc` CLI Reference
-
-Every `sbmc` subcommand prints a single JSON object to `stdout`:
-- Exit `0`: `"ok": true`
-- Exit `1`: runtime/protocol/transport error (`"ok": false, "error": "..."`)
-- Exit `2`: invalid CLI arguments
-
-```bash
-# Heartbeat / RTT probe over framed control channel
-sbmc probe [--ctrl <addr>] [--payload <text>] [--timeout-ms <ms>] [--retries <n>]
-
-# Send framed control command (trailing args joined by spaces)
-sbmc send [--ctrl <addr>] [--timeout-ms <ms>] [--retries <n>] [--no-reply] <cmd...>
-
-# Sample dirty console output (optionally wait for substring or strip in-band frames)
-sbmc console [--console <addr>] [--duration-ms <ms>] [--max-bytes <n>] \
-             [--until <substr>] [--send <text>] [--strip-frames]
-
-# Reliable chunked binary transfer over noisy UART (chunk-size 1..=252)
-sbmc transfer [--ctrl <addr>] (--put <local-path> | --get <local-path>) \
-              [--name <remote-name>] [--chunk-size <n>] [--verify] \
-              [--timeout-ms <ms>] [--retries <n>]
-
-# Out-of-Band QEMU QMP control
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] status
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] reset
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] quit
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] registers
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] hmc <command...>
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] screendump <ppm-path>
-sbmc qmp [--qmp <addr>] [--timeout-ms <ms>] raw <json-object>
-
-# Combined health check and optional OOB auto-recovery
-sbmc health [--ctrl <addr>] [--console <addr>] [--qmp <addr>] \
-            [--recover] [--wait-boot-ms <ms>] [--console-ms <ms>] \
-            [--timeout-ms <ms>] [--retries <n>]
-```
-
-Built-in target commands (`sbmc send <cmd>`):
-- Core responder: `info`, `uptime`, `echo <text>`, `xfer-info`, `noise <n>`, `hang`, `panic`
-- Bare-metal QEMU guest extras: `storm on`, `storm off`, `storm status`, `console <text>`
-
-## 4. Operational Playbooks
+## 5. Operational Playbooks
 
 ### Playbook A: Communicating Through Heavy `printk` Noise
-1. Run `sbmc probe` or `sbmc send info` on `SBMC_CTRL`; inspect `noise_bytes`,
-   `bad_frames`, and `attempts` in the JSON output.
-2. Never switch to parsing raw `SBMC_CONSOLE` for structured answers. Use
-   `sbmc console --strip-frames` only if a single-UART target multiplexes frames
-   and `printk` on one port.
-3. Under extreme noise bursts, tune `--timeout-ms` (e.g. `250`), `--retries`
-   (e.g. `10`), and smaller `--chunk-size` (e.g. `128`–`200`) for transfers.
+1. Run `sbmc --json probe` or `sbmc --json send info` on `SBMC_CTRL`; inspect
+   `noise_bytes`, `bad_frames`, and `attempts`.
+2. Use `sbmc --json console --strip-frames` only on single-UART targets where
+   frames and `printk` share one port.
+3. Under heavy storms, tune `--timeout-ms 250`, `--retries 10`,
+   `--chunk-size 128..200`, and `--window 1..4`.
 
-### Playbook B: Reliable Binary Transfer Over Noisy UART
-1. Upload with built-in CRC32 + readback verification:
+### Playbook B: Reliable File Transfer Over Noisy UART
+1. Upload with windowed ARQ + end-to-end CRC32 & SHA-256 verification:
    ```bash
-   sbmc transfer --put ./firmware.bin --name firmware.bin --chunk-size 200 --verify
+   sbmc --json put --name firmware.bin --chunk-size 200 --window 4 --verify ./firmware.bin
    ```
-2. Verify target metadata:
+2. Check target-side metadata (includes `crc` and `sha256`):
    ```bash
-   sbmc send xfer-info
+   sbmc --json send xfer-info
    ```
-3. Pull back to a local file when byte-level audit is needed:
+3. Read back and verify local integrity:
    ```bash
-   sbmc transfer --get ./firmware.readback.bin
+   sbmc --json get --chunk-size 200 --window 4 ./firmware.readback.bin
    ```
 
 ### Playbook C: Diagnosing & Recovering a Panicked or Hung Target
 Always gather evidence **before** resetting the VM:
 
-1. Assess state across all channels:
+1. Check composite health:
    ```bash
-   sbmc health --console-ms 350
+   sbmc --json health --console-ms 350
    ```
-   - `state: "healthy"` — all configured channels reachable.
-   - `state: "degraded"` — QMP VM is running, but `ctrl` is dead (classic kernel panic or CPU hang).
-   - `state: "stopped"` — VM paused/stopped in QEMU (`qmp.running == false`).
-   - `state: "unreachable"` — check QEMU process / socket paths.
-2. Collect forensic evidence while dead:
-   - Check dirty console for panic/watchdog traces:
+   - `healthy`: all configured endpoints reachable.
+   - `degraded`: QMP VM running, `ctrl` dead (kernel panic or CPU hang).
+   - `stopped`: VM paused/stopped in QEMU (`qmp.running == false`).
+   - `unreachable`: check QEMU process / socket paths.
+2. Collect forensic evidence while wedged:
+   - Dirty console panic check:
      ```bash
-     sbmc console --duration-ms 500 --until "Kernel panic"
+     sbmc --json console --duration-ms 500 --until "Kernel panic"
      ```
-   - If console is silent (e.g. `cli; hlt` hard lockup), dump vCPU registers OOB:
+   - OOB vCPU register dump (confirms `HLT=1` and `EIP`/`RIP` on silent lockups):
      ```bash
-     sbmc qmp registers
+     sbmc --json qmp registers
      ```
-     Look for `HLT=1` and `EIP`/`RIP` to confirm a halted CPU.
 3. Recover Out-of-Band:
-   - Automated one-shot recovery:
-     ```bash
-     sbmc health --recover --wait-boot-ms 5000
-     ```
-   - Or manual reset + poll:
-     ```bash
-     sbmc qmp reset
-     sbmc probe --retries 10 --timeout-ms 250
-     ```
-4. Confirm fresh boot: verify `sbmc probe` returns `"ok": true` and
-   `sbmc send uptime` reflects a reset uptime counter.
+   ```bash
+   sbmc --json health --recover --wait-boot-ms 5000
+   ```
+   Or manually: `sbmc --json qmp reset` followed by `sbmc --json probe --retries 10 --timeout-ms 250`.
+
+### Playbook D: Unattended Firmware/Kernel Regression Bisection
+When binary-searching across candidate kernel/firmware builds (`rev-0..rev-N-1`):
+1. Confirm `lo = 0` passes (`good`) and `hi = N-1` fails (`bad`).
+2. For each `mid = (lo + hi) // 2`:
+   - Boot the candidate ELF in an isolated QEMU run directory (`launch_qemu.py start --kernel <elf>`).
+   - Verify QMP running, COM1 `printk` liveness, COM2 `probe`, and revision ID (`send rev`).
+   - Enable noise storm (`send storm on`), transfer test payload with `sbmc --json put --window 4 --verify`, and execute target `selftest <len>` + `sbmc --json get`.
+   - On command failure/timeout: run `health`, `qmp registers` (`HLT=1`), and `console` to classify `panic` vs `hang_hlt`, then run `health --recover` to verify OOB QMP recovery before shutting down via `qmp quit`.
+   - On survival: compare `selftest` CRC32 and `get` SHA-256/byte readback to catch silent `corrupt_response` regressions.
+3. Advance `lo = mid` (`good`) or `hi = mid` (`bad`) until `lo + 1 == hi`; `hi` is the exact first bad revision.

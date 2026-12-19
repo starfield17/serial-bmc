@@ -22,6 +22,22 @@
 
 #define XFER_BUF_CAP 16384u
 
+/*
+ * Compile-time synthetic revision & fault injection knobs for dual-COM auto-bisect:
+ *   SBMC_REV_ID     : revision number reported by `rev` and boot banner (default 0)
+ *   SBMC_FAULT_MODE : 0 = healthy
+ *                     1 = panic   (kernel panic inside `selftest`, wedging COM2)
+ *                     2 = hang    (`cli; hlt` deadlock inside `selftest`; QMP sees HLT=1)
+ *                     3 = corrupt (silently corrupts SRAM payload & `selftest` CRC32)
+ */
+#ifndef SBMC_REV_ID
+#define SBMC_REV_ID 0u
+#endif
+
+#ifndef SBMC_FAULT_MODE
+#define SBMC_FAULT_MODE 0u
+#endif
+
 extern void cpu_halt_forever(void);
 
 /* --- x86 port I/O --- */
@@ -154,6 +170,35 @@ static size_t fmt_u32_pad3(char *buf, uint32_t v) {
     buf[1] = (char)('0' + ((v / 10u) % 10u));
     buf[2] = (char)('0' + (v % 10u));
     return 3u;
+}
+
+static size_t fmt_hex32(char *buf, uint32_t v) {
+    static const char HEX[] = "0123456789abcdef";
+    for (size_t i = 0u; i < 8u; i++) {
+        buf[7u - i] = HEX[v & 0xFu];
+        v >>= 4u;
+    }
+    return 8u;
+}
+
+static bool parse_u32_len(const char *s, size_t len, uint32_t *out) {
+    if (len == 0u) {
+        return false;
+    }
+    uint32_t acc = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        char c = s[i];
+        if (c < '0' || c > '9') {
+            return false;
+        }
+        uint32_t digit = (uint32_t)(c - '0');
+        if (acc > (0xFFFFFFFFu - digit) / 10u) {
+            return false;
+        }
+        acc = acc * 10u + digit;
+    }
+    *out = acc;
+    return true;
 }
 
 static size_t append_str(char *dst, size_t pos, size_t cap, const char *s) {
@@ -355,9 +400,106 @@ static void target_on_panic(void *ctx) {
     }
 }
 
+static void uart_put_u32(uint16_t base, uint32_t v) {
+    char num[12];
+    size_t n = fmt_u32(num, v);
+    uart_write(base, (const uint8_t *)num, n);
+}
+
+#if SBMC_FAULT_MODE == 1u
+static void trigger_regression_panic(void) {
+    uart_puts(COM1_BASE, "\n[PANIC] Kernel panic - not syncing: fw_verify null deref in rev=");
+    uart_put_u32(COM1_BASE, (uint32_t)SBMC_REV_ID);
+    uart_puts(COM1_BASE, "\n");
+    uart_puts(COM1_BASE, "[PANIC] CPU: 0 PID: 1 Comm: sbmc-guest Not tainted baremetal-x86\n");
+    uart_puts(COM1_BASE, "[PANIC] Call Trace: fw_verify -> target_on_custom_cmd -> kmain\n");
+    uart_puts(COM1_BASE, "[PANIC] ---[ end Kernel panic - not syncing: fw_verify regression ]---\n");
+    uart_flush_tx(COM1_BASE);
+
+    uint32_t last_panic_ms = pit_poll_ms();
+    for (;;) {
+        uint32_t now = pit_poll_ms();
+        if ((uint32_t)(now - last_panic_ms) >= 150u) {
+            last_panic_ms = now;
+            uart_puts(COM1_BASE, "[PANIC] Kernel panic - rev=");
+            uart_put_u32(COM1_BASE, (uint32_t)SBMC_REV_ID);
+            uart_puts(COM1_BASE, " CPU#0 wedged; awaiting OOB QMP system_reset\n");
+        }
+        cpu_pause();
+    }
+}
+#endif
+
+#if SBMC_FAULT_MODE == 2u
+static void trigger_regression_hang(void) {
+    uart_puts(COM1_BASE, "\n[LOCKUP] fw_verify spinlock deadlock in rev=");
+    uart_put_u32(COM1_BASE, (uint32_t)SBMC_REV_ID);
+    uart_puts(COM1_BASE, "; executing cli; hlt\n");
+    uart_flush_tx(COM1_BASE);
+    spin_ms(20u);
+    cpu_halt_forever();
+}
+#endif
+
 static int target_on_custom_cmd(void *ctx, const char *cmd, size_t cmd_len,
                                 uint8_t *out_resp, size_t resp_cap, bool *is_err) {
     (void)ctx;
+    if (streq_len(cmd, cmd_len, "rev")) {
+        char num[12];
+        size_t pos = append_bytes(out_resp, 0u, resp_cap, "rev=");
+        size_t n = fmt_u32(num, (uint32_t)SBMC_REV_ID);
+        for (size_t i = 0u; i < n && pos < resp_cap; i++) {
+            out_resp[pos++] = (uint8_t)num[i];
+        }
+        *is_err = false;
+        return (int)pos;
+    }
+    if (streq_len(cmd, cmd_len, "selftest") || starts_with_len(cmd, cmd_len, "selftest ")) {
+        uint32_t check_len = 256u;
+        if (cmd_len > 9u) {
+            if (!parse_u32_len(cmd + 9u, cmd_len - 9u, &check_len) || check_len == 0u || check_len > XFER_BUF_CAP) {
+                *is_err = true;
+                return (int)append_bytes(out_resp, 0u, resp_cap, "err:bad-selftest-len");
+            }
+        }
+#if SBMC_FAULT_MODE == 1u
+        trigger_regression_panic();
+#elif SBMC_FAULT_MODE == 2u
+        trigger_regression_hang();
+#elif SBMC_FAULT_MODE == 3u
+        /* Silently corrupt transferred firmware SRAM payload before digest check */
+        g_xfer_buf[check_len / 2u] ^= 0x5Au;
+#endif
+        uint32_t crc = sbmc_crc32(g_xfer_buf, (size_t)check_len);
+        char num[12];
+        char hex[8];
+        size_t pos = append_bytes(out_resp, 0u, resp_cap, "selftest=ok rev=");
+        size_t n = fmt_u32(num, (uint32_t)SBMC_REV_ID);
+        for (size_t i = 0u; i < n && pos < resp_cap; i++) {
+            out_resp[pos++] = (uint8_t)num[i];
+        }
+        pos = append_bytes(out_resp, pos, resp_cap, " len=");
+        n = fmt_u32(num, check_len);
+        for (size_t i = 0u; i < n && pos < resp_cap; i++) {
+            out_resp[pos++] = (uint8_t)num[i];
+        }
+        pos = append_bytes(out_resp, pos, resp_cap, " crc32=0x");
+        fmt_hex32(hex, crc);
+        for (size_t i = 0u; i < 8u && pos < resp_cap; i++) {
+            out_resp[pos++] = (uint8_t)hex[i];
+        }
+
+        uart_puts(COM1_BASE, "[SELFTEST] rev=");
+        uart_put_u32(COM1_BASE, (uint32_t)SBMC_REV_ID);
+        uart_puts(COM1_BASE, " len=");
+        uart_put_u32(COM1_BASE, check_len);
+        uart_puts(COM1_BASE, " crc32=0x");
+        uart_write(COM1_BASE, (const uint8_t *)hex, 8u);
+        uart_putc(COM1_BASE, '\n');
+
+        *is_err = false;
+        return (int)pos;
+    }
     if (streq_len(cmd, cmd_len, "storm on")) {
         g_storm_mode = true;
         g_storm_tx_count = 0u;
@@ -414,7 +556,9 @@ void kmain(void) {
     uart_init(COM2_BASE);
 
     uart_puts(COM1_BASE, "\n=== Serial-BMC Bare-Metal QEMU Guest (x86 Multiboot1 / SBMC/1) ===\n");
-    uart_puts(COM1_BASE, "[    0.000] boot: COM1=0x3F8 (noisy printk console) COM2=0x2F8 (SBMC/1 ctrl)\n");
+    uart_puts(COM1_BASE, "[    0.000] boot: rev=");
+    uart_put_u32(COM1_BASE, (uint32_t)SBMC_REV_ID);
+    uart_puts(COM1_BASE, " COM1=0x3F8 (noisy printk console) COM2=0x2F8 (SBMC/1 ctrl)\n");
 
     sbmc_target_ops_t ops;
     ops.ctx = NULL;

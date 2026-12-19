@@ -16,8 +16,8 @@ pub struct QmpClient<T: Transport = SerialStream> {
 
 impl QmpClient<SerialStream> {
     pub fn connect(ep: &Endpoint, timeout: Duration) -> Result<Self, String> {
-        let stream = SerialStream::connect(ep, timeout)
-            .map_err(|e| format!("QMP connect failed: {e}"))?;
+        let stream =
+            SerialStream::connect(ep, timeout).map_err(|e| format!("QMP connect failed: {e}"))?;
         Self::from_transport(stream, timeout)
     }
 }
@@ -47,7 +47,8 @@ impl<T: Transport> QmpClient<T> {
                 if trimmed.is_empty() {
                     continue;
                 }
-                return parse_json(trimmed).map_err(|e| format!("invalid QMP JSON '{trimmed}': {e}"));
+                return parse_json(trimmed)
+                    .map_err(|e| format!("invalid QMP JSON '{trimmed}': {e}"));
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -145,7 +146,11 @@ impl<T: Transport> QmpClient<T> {
         Ok(())
     }
 
-    pub fn execute(&mut self, command: &str, arguments: Option<JsonValue>) -> Result<JsonValue, String> {
+    pub fn execute(
+        &mut self,
+        command: &str,
+        arguments: Option<JsonValue>,
+    ) -> Result<JsonValue, String> {
         let mut fields = vec![("execute", JsonValue::Str(command.to_string()))];
         if let Some(args) = arguments {
             fields.push(("arguments", args));

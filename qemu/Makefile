@@ -2,9 +2,13 @@ CC      := gcc
 LD      := ld
 SIZE    := size
 
-BUILD_DIR := build
-CORE_DIR  := ../target-c99
-GUEST_DIR := guest
+BUILD_DIR  := build
+BISECT_DIR := $(BUILD_DIR)/bisect
+CORE_DIR   := ../target-c99
+GUEST_DIR  := guest
+
+REV_ID     ?= 0
+FAULT_MODE ?= 0
 
 CFLAGS  := -m32 -std=c99 -ffreestanding -fno-pic -fno-pie -fno-stack-protector \
            -fno-asynchronous-unwind-tables -Os -Wall -Wextra -Werror \
@@ -19,9 +23,18 @@ OBJS := $(BUILD_DIR)/boot.o \
 
 ELF := $(BUILD_DIR)/guest.elf
 
-.PHONY: all clean size
+.PHONY: all clean size rev
 
 all: $(ELF)
+
+rev: $(BUILD_DIR)/boot.o $(BUILD_DIR)/sbmc_proto.o $(BUILD_DIR)/sbmc_responder.o $(GUEST_DIR)/linker.ld
+	@mkdir -p $(BISECT_DIR)
+	$(CC) $(CFLAGS) -DSBMC_REV_ID=$(REV_ID)u -DSBMC_FAULT_MODE=$(FAULT_MODE)u \
+		-ffunction-sections -fdata-sections -c $(GUEST_DIR)/guest.c \
+		-o $(BISECT_DIR)/guest_r$(REV_ID)_f$(FAULT_MODE).o
+	$(LD) $(LDFLAGS) $(BUILD_DIR)/boot.o $(BISECT_DIR)/guest_r$(REV_ID)_f$(FAULT_MODE).o \
+		$(BUILD_DIR)/sbmc_proto.o $(BUILD_DIR)/sbmc_responder.o \
+		-o $(BISECT_DIR)/rev_$(REV_ID)_f$(FAULT_MODE).elf
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
